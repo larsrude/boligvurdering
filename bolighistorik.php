@@ -21,7 +21,9 @@ ini_set('display_errors', '0');
 // ------------------------- KONFIGURATION -------------------------
 const BIFROST_BASE = 'https://bifrost.dataforsyningen.dk';
 const BOLIGA_BASE  = 'https://api.boliga.dk/api/v2';
+const STATBANK_BASE = 'https://api.statbank.dk/v1/s20';
 const CACHE_TTL    = 3600;
+const STATBANK_CACHE_TTL = 21600;
 const UA           = 'Boligvurdering/2.0';
 // -----------------------------------------------------------------
 
@@ -168,7 +170,32 @@ function handleHistory(): void
     $parcels = $primaryProperty['matrikler'] ?? [];
 
     $salesRaw = selectSalesHistory($sold, $bbr);
+    $sales = normalizeSales($salesRaw);
     $valuationsRaw = is_array($bbr['evaluationInfos'] ?? null) ? $bbr['evaluationInfos'] : [];
+    $priceEstimate = null;
+    $today = new DateTimeImmutable('today');
+    $estimateSelection = selectEstimateSales($sold, $bbr, $salesRaw, $sales, $today);
+    if ($estimateSelection['fallback']) {
+        $warnings[] = 'Prisestimatet bruger den alternative salgshistorik, fordi den valgte historik ikke har gyldige salgsdata.';
+    }
+
+    if ($estimateSelection['sales'] !== []) {
+        try {
+            $estimateResult = buildPriceEstimate(
+                $estimateSelection['sales'],
+                $postnr,
+                $primaryProperty['kommuneKode'] ?? $bbr['municipalityCode'] ?? null,
+                $primaryProperty['kommune'] ?? null,
+                $bbr['propertyType'] ?? $sold['propertyType'] ?? null,
+                $bbr['propertyTypeName'] ?? null,
+                $today
+            );
+            $priceEstimate = $estimateResult['estimate'];
+            $warnings = array_merge($warnings, $estimateResult['warnings']);
+        } catch (Throwable $e) {
+            $warnings[] = 'Prisestimatet kunne ikke beregnes: ' . $e->getMessage();
+        }
+    }
 
     respondJson([
         'found'     => $properties !== [] || $boliga !== null,
@@ -185,7 +212,8 @@ function handleHistory(): void
             'rum'          => $unit['roomsQuantity'] ?? null,
         ],
         'properties' => $properties,
-        'sales'      => normalizeSales($salesRaw),
+        'sales'      => $sales,
+        'priceEstimate' => $priceEstimate,
         'valuations' => normalizeValuations($valuationsRaw),
         'warnings'  => $warnings,
     ]);
@@ -391,6 +419,432 @@ function propertyTypeName($type): ?string
     return $map[(int)$type] ?? ('Type ' . $type);
 }
 
+function statbankCategory($propertyType, ?string $propertyTypeName): ?array
+{
+    $categories = [
+        1 => ['code' => '1', 'label' => 'Enfamiliehus/rækkehus'],
+        2 => ['code' => '2', 'label' => 'Ejerlejlighed'],
+        3 => ['code' => '3', 'label' => 'Fritidshus'],
+    ];
+    $typeMap = [1 => 1, 2 => 1, 3 => 2, 4 => 3];
+    if (is_numeric($propertyType) && isset($typeMap[(int)$propertyType])) {
+        return $categories[$typeMap[(int)$propertyType]];
+    }
+
+    $nameMap = [
+        'villa' => 1,
+        'rækkehus' => 1,
+        'ejerlejlighed' => 2,
+        'fritidshus' => 3,
+    ];
+    $name = mb_strtolower(trim((string)$propertyTypeName));
+    return isset($nameMap[$name]) ? $categories[$nameMap[$name]] : null;
+}
+
+function latestValidSale(array $sales, DateTimeImmutable $today): ?array
+{
+    $latest = null;
+    $latestDate = null;
+    foreach ($sales as $sale) {
+        if (!is_array($sale)) {
+            continue;
+        }
+        $date = (string)($sale['dato'] ?? '');
+        $parsed = DateTimeImmutable::createFromFormat('!Y-m-d', $date);
+        $errors = DateTimeImmutable::getLastErrors();
+        if ($parsed === false || ($errors !== false && ($errors['warning_count'] > 0 || $errors['error_count'] > 0)) || $parsed->format('Y-m-d') !== $date) {
+            continue;
+        }
+        if ($parsed > $today || (int)$parsed->format('Y') < 1992) {
+            continue;
+        }
+        $price = $sale['pris'] ?? null;
+        if (!is_numeric($price) || (float)$price <= 0) {
+            continue;
+        }
+        if ($latestDate === null || $parsed > $latestDate) {
+            $latestDate = $parsed;
+            $latest = [
+                'date' => $date,
+                'price' => (float)$price,
+                'year' => (int)$parsed->format('Y'),
+                'quarter' => (int)ceil((int)$parsed->format('n') / 3),
+            ];
+        }
+    }
+    return $latest;
+}
+
+function selectEstimateSales(array $sold, array $bbr, array $selectedRaw, array $selectedSales, DateTimeImmutable $today): array
+{
+    if (latestValidSale($selectedSales, $today) !== null) {
+        return ['sales' => $selectedSales, 'fallback' => false];
+    }
+
+    $soldRaw = is_array($sold['sales'] ?? null) ? $sold['sales'] : [];
+    $bbrRaw = is_array($bbr['salesInfos'] ?? null) ? $bbr['salesInfos'] : [];
+    $alternateRaw = $selectedRaw === $soldRaw ? $bbrRaw : $soldRaw;
+    $alternateSales = normalizeSales($alternateRaw);
+    if (latestValidSale($alternateSales, $today) !== null) {
+        return ['sales' => $alternateSales, 'fallback' => true];
+    }
+
+    return ['sales' => $selectedSales, 'fallback' => false];
+}
+
+function normalizeMunicipalityCode($code): ?string
+{
+    $digits = preg_replace('/\D/', '', (string)$code);
+    if ($digits === '') {
+        return null;
+    }
+    $normalized = ltrim($digits, '0');
+    return $normalized === '' ? null : $normalized;
+}
+
+function statbankAreaSeries(string $table, string $areaVariable, string $areaCode, string $categoryCode): array
+{
+    $payload = [
+        'table' => $table,
+        'format' => 'JSONSTAT',
+        'lang' => 'da',
+        'valuePresentation' => 'Code',
+        'variables' => [
+            ['code' => $areaVariable, 'values' => [$areaCode]],
+            ['code' => 'EJKAT20', 'values' => [$categoryCode]],
+            ['code' => 'PRIS20', 'values' => ['REAL']],
+            ['code' => 'Tid', 'values' => ['*']],
+        ],
+    ];
+    $cacheKey = 'statbank_' . hash('sha256', json_encode($payload));
+    $response = httpJson('POST', STATBANK_BASE . '/data', $payload, [
+        'Content-Type: application/json',
+    ], $cacheKey, STATBANK_CACHE_TTL);
+    return parseStatbankSeries($response, $areaVariable, $areaCode, $categoryCode);
+}
+
+function statbankCategoryPositions($index, $labels = []): array
+{
+    $positions = [];
+    if (is_array($index) && $index !== []) {
+        $keys = array_keys($index);
+        $isList = $keys === range(0, count($index) - 1);
+        $stringValues = true;
+        foreach ($index as $value) {
+            if (!is_string($value)) {
+                $stringValues = false;
+                break;
+            }
+        }
+        if ($isList && $stringValues) {
+            foreach ($index as $position => $code) {
+                $positions[(string)$code] = $position;
+            }
+            return $positions;
+        }
+        foreach ($index as $code => $position) {
+            if (is_numeric($position)) {
+                $positions[(string)$code] = (int)$position;
+            }
+        }
+    }
+    if ($positions === [] && is_array($labels)) {
+        $position = 0;
+        foreach ($labels as $code => $label) {
+            if (is_string($label) || is_numeric($label)) {
+                $positions[(string)$code] = $position++;
+            }
+        }
+    }
+    return $positions;
+}
+
+function statbankDataset(array $response): array
+{
+    $dataset = $response;
+    for ($depth = 0; $depth < 4; $depth++) {
+        if (isset($dataset['dimension']) && is_array($dataset['dimension'])) {
+            return $dataset;
+        }
+        if (isset($dataset['dataset']) && is_array($dataset['dataset'])) {
+            $dataset = $dataset['dataset'];
+            continue;
+        }
+        foreach ($dataset as $value) {
+            if (is_array($value) && isset($value['dimension']) && is_array($value['dimension'])) {
+                return $value;
+            }
+        }
+        break;
+    }
+    throw new RuntimeException('StatBank returnerede et uventet JSON-stat-format.', 502);
+}
+
+function statbankPositionForCode(array $positions, string $code): ?int
+{
+    foreach ($positions as $category => $position) {
+        if ((string)$category === $code) {
+            return (int)$position;
+        }
+    }
+    return null;
+}
+
+function parseStatbankSeries(array $response, string $areaVariable, string $areaCode, string $categoryCode): array
+{
+    $dataset = statbankDataset($response);
+    $dimensions = $dataset['dimension'];
+    $ids = isset($dataset['id']) && is_array($dataset['id']) ? array_values($dataset['id']) : (isset($dimensions['id']) && is_array($dimensions['id']) ? array_values($dimensions['id']) : []);
+    $sizes = isset($dataset['size']) && is_array($dataset['size']) ? array_values($dataset['size']) : (isset($dimensions['size']) && is_array($dimensions['size']) ? array_values($dimensions['size']) : []);
+    $values = isset($dataset['value']) && is_array($dataset['value']) ? $dataset['value'] : [];
+    if ($ids === [] || count($ids) !== count($sizes)) {
+        throw new RuntimeException('StatBank returnerede ufuldstændige dimensionsdata.', 502);
+    }
+    foreach ([$areaVariable, 'EJKAT20', 'PRIS20', 'Tid'] as $requiredDimension) {
+        if (!in_array($requiredDimension, $ids, true)) {
+            throw new RuntimeException('StatBank-svaret mangler dimensionen ' . $requiredDimension . '.', 502);
+        }
+    }
+
+    $timeIndex = array_search('Tid', $ids, true);
+    $selectedPositions = [];
+    $dimensionPositions = [];
+    $selection = [$areaVariable => $areaCode, 'EJKAT20' => $categoryCode, 'PRIS20' => 'REAL'];
+    foreach ($ids as $index => $id) {
+        $category = isset($dimensions[$id]['category']) && is_array($dimensions[$id]['category']) ? $dimensions[$id]['category'] : [];
+        $positions = statbankCategoryPositions($category['index'] ?? [], $category['label'] ?? []);
+        $dimensionPositions[$index] = $positions;
+        if ($index === $timeIndex) {
+            continue;
+        }
+        if (isset($selection[$id])) {
+            $position = statbankPositionForCode($positions, (string)$selection[$id]);
+            if ($position === null) {
+                throw new RuntimeException('StatBank-svaret indeholder ikke den ønskede værdi for ' . $id . '.', 502);
+            }
+            $selectedPositions[$index] = $position;
+        } elseif ((int)$sizes[$index] === 1) {
+            $selectedPositions[$index] = $positions === [] ? 0 : (int)reset($positions);
+        } else {
+            throw new RuntimeException('StatBank-svaret har en uventet flerdimensional værdi for ' . $id . '.', 502);
+        }
+    }
+
+    $timePositions = $dimensionPositions[$timeIndex];
+    if ($timePositions === []) {
+        throw new RuntimeException('StatBank-svaret indeholder ingen tidsperioder.', 502);
+    }
+    $rows = [];
+    foreach ($timePositions as $code => $timePosition) {
+        if (!preg_match('/^(\d{4})[KQ]([1-4])$/i', (string)$code, $matches)) {
+            continue;
+        }
+        $offset = 0;
+        $stride = 1;
+        for ($index = count($ids) - 1; $index >= 0; $index--) {
+            $position = $index === $timeIndex ? $timePosition : ($selectedPositions[$index] ?? 0);
+            $offset += $position * $stride;
+            $stride *= max(1, (int)$sizes[$index]);
+        }
+        if (!array_key_exists($offset, $values) || !is_numeric($values[$offset]) || (float)$values[$offset] <= 0) {
+            continue;
+        }
+        $period = sprintf('%04dK%d', (int)$matches[1], (int)$matches[2]);
+        $rows[$period] = [
+            'period' => $period,
+            'year' => (int)$matches[1],
+            'quarter' => (int)$matches[2],
+            'value' => (float)$values[$offset],
+        ];
+    }
+
+    $rows = array_values($rows);
+    usort($rows, static function (array $a, array $b): int {
+        return ($a['year'] * 10 + $a['quarter']) <=> ($b['year'] * 10 + $b['quarter']);
+    });
+
+    $areaLabel = '';
+    $labels = $dimensions[$areaVariable]['category']['label'] ?? [];
+    if (is_array($labels)) {
+        foreach ($labels as $code => $label) {
+            if ((string)$code === $areaCode && is_string($label)) {
+                $areaLabel = $label;
+                break;
+            }
+        }
+        if ($areaLabel === '' && count($labels) === 1 && is_string(reset($labels))) {
+            $areaLabel = reset($labels);
+        }
+    }
+
+    return [
+        'rows' => $rows,
+        'updated' => $dataset['updated'] ?? $response['updated'] ?? null,
+        'areaLabel' => $areaLabel,
+    ];
+}
+
+function calculatePriceEstimate(array $sale, array $series, DateTimeImmutable $today): array
+{
+    $values = [];
+    $currentPeriod = (int)$today->format('Y') * 10 + (int)ceil((int)$today->format('n') / 3);
+    $latest = null;
+    foreach ($series as $row) {
+        if (!is_array($row) || !isset($row['year'], $row['quarter'], $row['value']) || !is_numeric($row['value']) || (float)$row['value'] <= 0) {
+            continue;
+        }
+        $year = (int)$row['year'];
+        $quarter = (int)$row['quarter'];
+        if ($quarter < 1 || $quarter > 4 || $year * 10 + $quarter > $currentPeriod) {
+            continue;
+        }
+        $period = sprintf('%04dK%d', $year, $quarter);
+        $values[$period] = (float)$row['value'];
+        if ($latest === null || $year * 10 + $quarter > $latest['year'] * 10 + $latest['quarter']) {
+            $latest = ['year' => $year, 'quarter' => $quarter, 'period' => $period];
+        }
+    }
+
+    $baselinePeriod = sprintf('%04dK%d', $sale['year'], $sale['quarter']);
+    if (!isset($values[$baselinePeriod])) {
+        throw new RuntimeException('der mangler en offentliggjort områdeværdi for salgskvartalet ' . $baselinePeriod, 502);
+    }
+    if ($latest === null || $latest['year'] * 10 + $latest['quarter'] <= $sale['year'] * 10 + $sale['quarter']) {
+        throw new RuntimeException('der er ingen nyere statistikperioder end salget', 502);
+    }
+
+    $baselineValue = $values[$baselinePeriod];
+    $points = [[
+        'period' => $baselinePeriod,
+        'year' => $sale['year'],
+        'quarter' => $sale['quarter'],
+        'price' => (int)round($sale['price']),
+        'changePercent' => null,
+        'areaSqmPrice' => $baselineValue,
+        'kind' => 'sale',
+    ]];
+    $warnings = [];
+    $missing = [];
+    $estimateCount = 0;
+
+    for ($year = $sale['year']; $year <= $latest['year']; $year++) {
+        $quarter = $year === $latest['year'] ? $latest['quarter'] : 4;
+        if ($year * 10 + $quarter <= $sale['year'] * 10 + $sale['quarter']) {
+            continue;
+        }
+        $period = sprintf('%04dK%d', $year, $quarter);
+        if (!isset($values[$period])) {
+            $missing[] = $period;
+            continue;
+        }
+        $ratio = $values[$period] / $baselineValue;
+        $points[] = [
+            'period' => $period,
+            'year' => $year,
+            'quarter' => $quarter,
+            'price' => (int)round($sale['price'] * $ratio),
+            'changePercent' => round(($ratio - 1) * 100, 1),
+            'areaSqmPrice' => $values[$period],
+            'kind' => 'estimate',
+        ];
+        $estimateCount++;
+    }
+
+    if ($estimateCount === 0) {
+        throw new RuntimeException('der er ingen brugbare nyere statistikperioder', 502);
+    }
+    if ($missing !== []) {
+        $warnings[] = 'Nogle år kunne ikke beregnes, fordi den pågældende kvartalsværdi er undertrykt eller mangler: ' . implode(', ', $missing) . '.';
+    }
+    $latestNumber = $latest['year'] * 10 + $latest['quarter'];
+    if ($latestNumber < $currentPeriod) {
+        $warnings[] = 'Seneste publicerede statistikperiode er ' . $latest['period'] . '; nyere perioder er endnu ikke tilgængelige.';
+    }
+
+    return [
+        'latestPeriod' => $latest['period'],
+        'points' => $points,
+        'warnings' => $warnings,
+    ];
+}
+
+function buildPriceEstimate(array $sales, string $postnr, $municipalityCode, ?string $municipalityName, $propertyType, ?string $propertyTypeName, ?DateTimeImmutable $today = null, ?callable $seriesFetcher = null): array
+{
+    $today = $today ?? new DateTimeImmutable('today');
+    $category = statbankCategory($propertyType, $propertyTypeName);
+    if ($category === null) {
+        return [
+            'estimate' => null,
+            'warnings' => ['Prisestimatet kan ikke beregnes, fordi boligtypen ikke kunne matches til en kategori i Finance Denmarks statistik. Andelsboliger og visse andre boligtyper er ikke dækket.'],
+        ];
+    }
+
+    $sale = latestValidSale($sales, $today);
+    if ($sale === null) {
+        return [
+            'estimate' => null,
+            'warnings' => ['Prisestimatet kan ikke beregnes, fordi der ikke findes et gyldigt seneste salg med dato og pris inden for statistikkens periode.'],
+        ];
+    }
+
+    $attempts = [];
+    if (preg_match('/^\d{4}$/', $postnr)) {
+        $attempts[] = [
+            'type' => 'postnr',
+            'table' => 'BM011',
+            'variable' => 'PNR20',
+            'code' => $postnr,
+            'label' => 'Postnummer ' . $postnr,
+        ];
+    }
+    $normalizedMunicipality = normalizeMunicipalityCode($municipalityCode);
+    if ($normalizedMunicipality !== null) {
+        $attempts[] = [
+            'type' => 'kommune',
+            'table' => 'BM010',
+            'variable' => 'OMR20',
+            'code' => $normalizedMunicipality,
+            'label' => ($municipalityName ? $municipalityName . ' ' : '') . '(kommune ' . $normalizedMunicipality . ')',
+        ];
+    }
+
+    $errors = [];
+    foreach ($attempts as $attempt) {
+        try {
+            $series = $seriesFetcher !== null
+                ? $seriesFetcher($attempt, $category['code'])
+                : statbankAreaSeries($attempt['table'], $attempt['variable'], $attempt['code'], $category['code']);
+            $calculation = calculatePriceEstimate($sale, $series['rows'] ?? [], $today);
+            $warnings = $calculation['warnings'];
+            if ($errors !== []) {
+                $warnings[] = 'Postnummerdata kunne ikke bruges; estimatet bruger kommunedata i stedet.';
+            }
+            return [
+                'estimate' => [
+                    'saleDate' => $sale['date'],
+                    'salePrice' => (int)round($sale['price']),
+                    'areaType' => $attempt['type'],
+                    'areaCode' => $attempt['code'],
+                    'areaName' => ($series['areaLabel'] ?? '') ?: $attempt['label'],
+                    'category' => $category['label'],
+                    'table' => $attempt['table'],
+                    'updated' => $series['updated'] ?? null,
+                    'latestPeriod' => $calculation['latestPeriod'],
+                    'points' => $calculation['points'],
+                ],
+                'warnings' => $warnings,
+            ];
+        } catch (Throwable $e) {
+            $errors[] = $attempt['label'] . ': ' . $e->getMessage();
+        }
+    }
+
+    return [
+        'estimate' => null,
+        'warnings' => ['Prisestimatet kunne ikke beregnes. ' . ($errors !== [] ? implode('; ', $errors) . '.' : 'Der blev ikke fundet et brugbart statistikområde.')],
+    ];
+}
+
 function bifrostToken(): string
 {
     $token = getenv('BIFROST_API_KEY');
@@ -558,13 +1012,17 @@ function renderPage(): void
   .loading { color:#64748b; font-size:14px; padding:12px 0; }
   .kv { display:grid; grid-template-columns:max-content 1fr; gap:4px 16px; font-size:14px; }
   .kv dt { color:#64748b; } .kv dd { margin:0; font-weight:600; }
+  .estimate-intro { color:#64748b; font-size:13px; line-height:1.5; margin:0 0 14px; }
+  .estimate-disclaimer { background:#fff7ed; color:#9a3412; border-radius:8px; padding:10px 12px; font-size:12px; line-height:1.5; margin:14px 0 0; }
+  .sale-baseline { background:#f8fafc; font-weight:600; }
+  .estimate-note { color:#64748b; font-size:12px; line-height:1.5; margin:12px 0 0; }
   footer { color:#64748b; font-size:12px; margin-top:24px; line-height:1.6; }
 </style>
 </head>
 <body>
 <main>
   <h1>Boligvurdering</h1>
-  <p class="sub">Indtast en adresse og se officielle ejendomsdata samt BBR-, salgs- og vurderingshistorik.</p>
+  <p class="sub">Indtast en adresse og se officielle ejendomsdata, BBR-, salgs- og vurderingshistorik samt indeksregulerede prisestimater.</p>
 
   <?php if (bifrostToken() === ''): ?>
     <div class="notice error">Bifrost-nøglen er ikke konfigureret. Sæt BIFROST_API_KEY eller opret boligvurdering-config.php ved siden af scriptet.</div>
@@ -577,7 +1035,7 @@ function renderPage(): void
 
   <div id="notice"></div>
   <div id="result"></div>
-  <footer>Adressedata og ejendomskoblinger: Klimadatastyrelsen via Bifrost, CC BY 4.0.<br>BBR-, salgs- og vurderingsdata: Boliga. Boligas API er uofficielt og kan ændre sig.</footer>
+  <footer>Adressedata og ejendomskoblinger: Klimadatastyrelsen via Bifrost, CC BY 4.0.<br>BBR-, salgs- og vurderingsdata: Boliga. Boligas API er uofficielt og kan ændre sig.<br>Prisstatistik til estimater: Finance Denmark via Danmarks Statistik, StatBank (BM010/BM011). Estimater er ikke ejendomsvurderinger.</footer>
 </main>
 <script>
 "use strict";
@@ -589,6 +1047,7 @@ let items = [], active = -1, timer = null, searchVersion = 0;
 const esc = value => String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[ch]));
 const fmt = n => n == null || n === "" ? "-" : new Intl.NumberFormat("da-DK").format(n);
 const fmtKr = n => n == null || n === "" ? "-" : new Intl.NumberFormat("da-DK").format(n) + " kr.";
+const fmtPeriod = period => String(period || "").replace(/^(\d{4})K([1-4])$/, "$1 K$2");
 
 async function fetchJson(url) {
   const response = await fetch(url);
@@ -705,6 +1164,7 @@ function render(title, data) {
   const i = data.info || {};
   const sales = Array.isArray(data.sales) ? data.sales : [];
   const valuations = Array.isArray(data.valuations) ? data.valuations : [];
+  const estimate = data.priceEstimate && Array.isArray(data.priceEstimate.points) ? data.priceEstimate : null;
   resultEl.innerHTML = `
     <div class="card">
       <h2>${esc(i.adresse || title)}</h2>
@@ -733,6 +1193,27 @@ function render(title, data) {
         </tr>`).join("")}</tbody>
       </table>` : `<p>Ingen registrerede salg.</p>`}
     </div>
+    ${estimate && estimate.points.length ? `<div class="card">
+      <h2>Estimeret prisudvikling</h2>
+      <p class="estimate-intro">Seneste registrerede salg er brugt som udgangspunkt. De efterfølgende beløb er indeksregulerede estimater frem til seneste publicerede statistikperiode (${esc(fmtPeriod(estimate.latestPeriod))}).</p>
+      <dl class="kv">
+        <dt>Udgangspunkt</dt><dd>${esc(estimate.saleDate)} · ${esc(fmtKr(estimate.salePrice))}</dd>
+        <dt>Statistikområde</dt><dd>${esc(estimate.areaName)}</dd>
+        <dt>Boligkategori</dt><dd>${esc(estimate.category)}</dd>
+        <dt>Kilde</dt><dd>Finance Denmark / StatBank ${esc(estimate.table)}</dd>
+      </dl>
+      <table>
+        <thead><tr><th>Periode</th><th class="num">Pris / estimat</th><th class="num">Ændring</th><th class="num">Område kr./m²</th></tr></thead>
+        <tbody>${estimate.points.map(p => `<tr class="${p.kind === "sale" ? "sale-baseline" : ""}">
+          <td>${esc(fmtPeriod(p.period))}${p.kind === "sale" ? " (registreret salg)" : ""}</td>
+          <td class="num">${esc(fmtKr(p.price))}</td>
+          <td class="num">${p.changePercent != null ? esc(fmt(p.changePercent) + " %") : "-"}</td>
+          <td class="num">${esc(fmt(Math.round(p.areaSqmPrice)))}</td>
+        </tr>`).join("")}</tbody>
+      </table>
+      <p class="estimate-note">Beregning: seneste salgspris × områdets gennemsnitlige realiserede kr./m² i målperioden ÷ områdets kr./m² i salgskvartalet. Salgs kvartalet er udgangspunktet; afsluttede år vises med K4, og det seneste år bruger seneste publicerede kvartal.</p>
+      <p class="estimate-disclaimer"><strong>Ikke en ejendomsvurdering.</strong> Estimaterne tager ikke højde for renoveringer, vedligeholdelse, stand, ændringer af ejendommen eller andre ejendomsspecifikke forhold. Især små områder og kvartaler med få handler kan give usikre resultater.</p>
+    </div>` : ""}
     ${valuations.length ? `<div class="card">
       <h2>Offentlige vurderinger</h2>
       <table>
