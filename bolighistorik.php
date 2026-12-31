@@ -167,9 +167,7 @@ function handleHistory(): void
     $primaryProperty = $properties[0] ?? [];
     $parcels = $primaryProperty['matrikler'] ?? [];
 
-    $salesRaw = is_array($sold['sales'] ?? null) && $sold['sales'] !== []
-        ? $sold['sales']
-        : (is_array($bbr['salesInfos'] ?? null) ? $bbr['salesInfos'] : []);
+    $salesRaw = selectSalesHistory($sold, $bbr);
     $valuationsRaw = is_array($bbr['evaluationInfos'] ?? null) ? $bbr['evaluationInfos'] : [];
 
     respondJson([
@@ -303,6 +301,17 @@ function normalizeAddress(string $value): string
     $value = mb_strtolower(trim($value));
     $value = preg_replace('/[\s,;.]+/u', ' ', $value) ?? $value;
     return trim($value);
+}
+
+function selectSalesHistory(array $sold, array $bbr): array
+{
+    $soldSales = is_array($sold['sales'] ?? null) ? $sold['sales'] : [];
+    $bbrSales = is_array($bbr['salesInfos'] ?? null) ? $bbr['salesInfos'] : [];
+
+    if ($bbrSales !== [] && count($bbrSales) >= count($soldSales)) {
+        return $bbrSales;
+    }
+    return $soldSales;
 }
 
 function normalizeSales(array $sales): array
