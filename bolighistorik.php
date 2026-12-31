@@ -10,8 +10,8 @@
  *   ?action=history&adresse=..&refKind=..&refId=.. -> ejendomsdata og historik
  *
  * Opsætning: læg filen på din hjemmeside og sæt miljøvariablen BIFROST_API_KEY
- * til din API-nøgle fra Dataforsyningen. Kræver PHP 7.4+ med cURL og mbstring
- * (cURL kan erstattes af allow_url_fopen=1).
+ * eller opret boligvurdering-config.php ved siden af scriptet. Se example-filen.
+ * Kræver PHP 7.4+ med cURL og mbstring (cURL kan erstattes af allow_url_fopen=1).
  */
 
 declare(strict_types=1);
@@ -385,14 +385,25 @@ function propertyTypeName($type): ?string
 function bifrostToken(): string
 {
     $token = getenv('BIFROST_API_KEY');
-    return $token === false ? '' : trim($token);
+    if ($token !== false && trim($token) !== '') {
+        return trim($token);
+    }
+
+    $configPath = __DIR__ . '/boligvurdering-config.php';
+    if (is_file($configPath)) {
+        $config = include $configPath;
+        if (is_array($config) && isset($config['bifrost_api_key'])) {
+            return trim((string)$config['bifrost_api_key']);
+        }
+    }
+    return '';
 }
 
 function bifrostRequest(string $path, array $payload, int $ttl): array
 {
     $token = bifrostToken();
     if ($token === '') {
-        throw new RuntimeException('BIFROST_API_KEY er ikke konfigureret.', 500);
+        throw new RuntimeException('Bifrost-nøglen er ikke konfigureret. Sæt BIFROST_API_KEY eller opret boligvurdering-config.php.', 500);
     }
     $url = BIFROST_BASE . $path;
     $cacheKey = 'bifrost_' . hash('sha256', $path . "\n" . json_encode($payload));
@@ -548,7 +559,7 @@ function renderPage(): void
   <p class="sub">Indtast en adresse og se officielle ejendomsdata samt BBR-, salgs- og vurderingshistorik.</p>
 
   <?php if (bifrostToken() === ''): ?>
-    <div class="notice error">BIFROST_API_KEY er ikke konfigureret. Sæt miljøvariablen på serveren for at aktivere adressesøgning.</div>
+    <div class="notice error">Bifrost-nøglen er ikke konfigureret. Sæt BIFROST_API_KEY eller opret boligvurdering-config.php ved siden af scriptet.</div>
   <?php endif; ?>
 
   <div class="search">
