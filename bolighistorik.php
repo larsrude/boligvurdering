@@ -308,10 +308,10 @@ function selectSalesHistory(array $sold, array $bbr): array
     $soldSales = is_array($sold['sales'] ?? null) ? $sold['sales'] : [];
     $bbrSales = is_array($bbr['salesInfos'] ?? null) ? $bbr['salesInfos'] : [];
 
-    if ($bbrSales !== [] && count($bbrSales) >= count($soldSales)) {
-        return $bbrSales;
+    if ($soldSales !== [] && count($soldSales) >= count($bbrSales)) {
+        return $soldSales;
     }
-    return $soldSales;
+    return $bbrSales;
 }
 
 function normalizeSales(array $sales): array
