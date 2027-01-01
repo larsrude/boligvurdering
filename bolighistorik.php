@@ -462,6 +462,20 @@ function findListingPrice($value, int $depth = 0): ?float
     return null;
 }
 
+function listingIdentity(array $listing): ?string
+{
+    foreach (['id', 'listingId', 'currentEstateId', 'activeEstateId', 'estateId'] as $key) {
+        if (!isset($listing[$key]) || !is_scalar($listing[$key])) {
+            continue;
+        }
+        $value = trim((string)$listing[$key]);
+        if ($value !== '' && $value !== '0') {
+            return $value;
+        }
+    }
+    return null;
+}
+
 function activeListingPrice(array $boliga): ?float
 {
     $paths = [
@@ -472,7 +486,14 @@ function activeListingPrice(array $boliga): ?float
     $sold = isset($boliga['sold']) && is_array($boliga['sold']) ? $boliga['sold'] : [];
     $soldActive = listingIsActive($sold);
     $parentActive = listingIsActive($boliga);
-    $lastListingPrice = isset($boliga['lastListingPrice']) && is_numeric($boliga['lastListingPrice']) && (float)$boliga['lastListingPrice'] > 0 ? (float)$boliga['lastListingPrice'] : null;
+    $currentEstateId = null;
+    foreach ([$sold['currentEstateId'] ?? null, $boliga['currentEstateId'] ?? null] as $value) {
+        if (is_scalar($value) && trim((string)$value) !== '' && trim((string)$value) !== '0') {
+            $currentEstateId = trim((string)$value);
+            break;
+        }
+    }
+    $candidates = [];
     foreach ($paths as $path) {
         $candidate = arrayPath($boliga, $path);
         if (!is_array($candidate)) {
@@ -480,31 +501,66 @@ function activeListingPrice(array $boliga): ?float
         }
         $rows = isset($candidate[0]) && is_array($candidate[0]) ? $candidate : [$candidate];
         foreach ($rows as $row) {
-            if (!is_array($row)) {
+            if (is_array($row)) {
+                $candidates[] = ['row' => $row, 'leaf' => $path[count($path) - 1]];
+            }
+        }
+    }
+
+    $currentMatch = false;
+    if ($currentEstateId !== null) {
+        foreach ($candidates as $candidate) {
+            $row = $candidate['row'];
+            if (listingIdentity($row) !== $currentEstateId) {
                 continue;
             }
             $candidateActive = listingIsActive($row);
-            if (listingHasActiveFlag($row) && !$candidateActive) {
+            if ((listingHasActiveFlag($row) && !$candidateActive) || (!$candidateActive && !$soldActive && !$parentActive)) {
                 continue;
             }
-            $leaf = $path[count($path) - 1];
-            $implicitActive = in_array($leaf, ['currentListing', 'activeListing', 'activeEstate'], true);
-            $currentEstate = $leaf === 'currentEstate' && ($candidateActive || $soldActive || $parentActive);
-            if (!$implicitActive && !$currentEstate && !$candidateActive) {
-                continue;
-            }
+            $currentMatch = true;
             $price = findListingPrice($row);
-            if ($price === null) {
-                $price = $lastListingPrice;
-            }
             if ($price !== null) {
                 return $price;
             }
         }
+        if ($currentMatch) {
+            return null;
+        }
+    }
+
+    foreach ($candidates as $candidate) {
+        if (!listingIsActive($candidate['row'])) {
+            continue;
+        }
+        $price = findListingPrice($candidate['row']);
+        if ($price !== null) {
+            return $price;
+        }
+    }
+
+    if ($currentEstateId !== null) {
+        return null;
+    }
+
+    foreach ($candidates as $candidate) {
+        $row = $candidate['row'];
+        if (listingHasActiveFlag($row)) {
+            continue;
+        }
+        $leaf = $candidate['leaf'];
+        $implicitActive = in_array($leaf, ['currentListing', 'activeListing', 'activeEstate'], true);
+        $currentEstate = $leaf === 'currentEstate' && ($soldActive || $parentActive);
+        if (!$implicitActive && !$currentEstate) {
+            continue;
+        }
+        $price = findListingPrice($row);
+        if ($price !== null) {
+            return $price;
+        }
     }
     if ($soldActive) {
-        $price = findListingPrice($sold);
-        return $price ?? $lastListingPrice;
+        return findListingPrice($sold);
     }
     return null;
 }
