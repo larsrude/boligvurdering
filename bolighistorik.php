@@ -24,6 +24,9 @@ const BOLIGA_BASE  = 'https://api.boliga.dk/api/v2';
 const STATBANK_BASE = 'https://api.statbank.dk/v1/s20';
 const BOND_YIELD_URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=IRLTLT01DKM156N';
 const BOND_YIELD_SOURCE = 'OECD via FRED, IRLTLT01DKM156N (10-årig dansk statsobligationsrente)';
+const BOND_YIELD_FALLBACK_URL = 'https://finansdanmark.dk/tal-og-data/boligstatistik/obligationsrenter/';
+const BOND_YIELD_FALLBACK_RATE = 2.92;
+const BOND_YIELD_FALLBACK_SOURCE = 'Illustrativ reserve: Finance Denmark kort DKK-realkreditrente, uge 51 2026 (2,92% p.a.)';
 const CACHE_TTL    = 3600;
 const STATBANK_CACHE_TTL = 21600;
 const BOND_YIELD_CACHE_TTL = 86400;
@@ -650,8 +653,58 @@ function statbankAreaSeries(string $table, string $areaVariable, string $areaCod
 
 function bondYieldSeries(): array
 {
-    $csv = httpText(BOND_YIELD_URL, 'bond_yield_' . hash('sha256', BOND_YIELD_URL), BOND_YIELD_CACHE_TTL);
-    return parseBondYieldCsv($csv);
+    try {
+        $series = parseBondYieldCsv(httpText(BOND_YIELD_URL, 'bond_yield_' . hash('sha256', BOND_YIELD_URL), BOND_YIELD_CACHE_TTL));
+        $series['source'] = BOND_YIELD_SOURCE;
+        $series['fallback'] = false;
+        $series['warnings'] = [];
+        return $series;
+    } catch (Throwable $primaryError) {
+        $warnings = ['Det historiske renteopslag fejlede; der bruges en flad illustrativ dansk realkreditrente i stedet: ' . $primaryError->getMessage()];
+        try {
+            $html = httpText(BOND_YIELD_FALLBACK_URL, 'bond_yield_fallback_' . hash('sha256', BOND_YIELD_FALLBACK_URL), BOND_YIELD_CACHE_TTL, 'html');
+            $series = parseFinanceDenmarkFallback($html);
+            $series['warnings'] = $warnings;
+            return $series;
+        } catch (Throwable $fallbackError) {
+            $warnings[] = 'Finance Denmark-fallback kunne heller ikke hentes; der bruges den faste illustrative reservesats på 2,92% p.a.: ' . $fallbackError->getMessage();
+            return [
+                'rates' => [],
+                'latestDate' => '2026-W51',
+                'latestRate' => BOND_YIELD_FALLBACK_RATE,
+                'flatRate' => BOND_YIELD_FALLBACK_RATE,
+                'source' => BOND_YIELD_FALLBACK_SOURCE,
+                'fallback' => true,
+                'warnings' => $warnings,
+            ];
+        }
+    }
+}
+
+function parseFinanceDenmarkFallback(string $html): array
+{
+    $text = preg_replace('/<[^>]*>/', ' ', $html) ?? $html;
+    $text = html_entity_decode($text, ENT_QUOTES | ENT_HTML5, 'UTF-8');
+    $text = preg_replace('/\s+/u', ' ', $text) ?? $text;
+    $pattern = '/Seneste opgørelse af obligationsrenten.*?Kort obligationsrente\s*\(DKK\).*?Uge\s+(\d{1,2})\s+(\d+(?:[,.]\d+)?)\s+(\d+(?:[,.]\d+)?)\s+(\d+(?:[,.]\d+)?).*?Senest opdateret\s+uge\s+(\d{1,2})\s+(\d{4})/is';
+    if (!preg_match($pattern, $text, $matches)) {
+        throw new RuntimeException('Finance Denmark-svaret indeholder ikke den kort DKK-rente.', 502);
+    }
+    $rate = (float)str_replace(',', '.', $matches[2]);
+    $week = (int)$matches[5];
+    $year = (int)$matches[6];
+    if ($rate <= 0 || $week < 1 || $week > 53 || $year < 1997) {
+        throw new RuntimeException('Finance Denmark returnerede en ugyldig fallback-rente.', 502);
+    }
+    return [
+        'rates' => [],
+        'latestDate' => sprintf('%04d-W%02d', $year, $week),
+        'latestRate' => $rate,
+        'flatRate' => $rate,
+        'source' => 'Finance Denmark, kort realkreditobligationsrente (DKK), uge ' . $week . ' ' . $year . ' (flad illustrativ fallback)',
+        'fallback' => true,
+        'warnings' => [],
+    ];
 }
 
 function parseBondYieldCsv(string $csv): array
@@ -717,21 +770,38 @@ function bondYieldForPeriod(array $series, int $year, int $quarter): ?array
 function addBondYieldsToEstimate(array $estimate, array $series): array
 {
     $partial = false;
+    $fallback = (bool)($series['fallback'] ?? false);
+    $flatRate = isset($series['flatRate']) && is_numeric($series['flatRate']) ? (float)$series['flatRate'] : null;
     foreach ($estimate['points'] as &$point) {
         if (!isset($point['year'], $point['quarter'])) {
+            continue;
+        }
+        if ($flatRate !== null) {
+            $point['bondYield'] = $flatRate;
+            $point['bondYieldCarried'] = false;
+            $point['bondYieldPartial'] = true;
+            $point['bondYieldFallback'] = true;
             continue;
         }
         $yield = bondYieldForPeriod($series, (int)$point['year'], (int)$point['quarter']);
         $point['bondYield'] = $yield['rate'] ?? null;
         $point['bondYieldCarried'] = $yield['carried'] ?? false;
         $point['bondYieldPartial'] = $yield['partial'] ?? false;
+        $point['bondYieldFallback'] = false;
         $partial = $partial || (bool)($yield['partial'] ?? false);
     }
     unset($point);
-    $estimate['bondYieldSource'] = BOND_YIELD_SOURCE;
+    $estimate['bondYieldSource'] = $series['source'] ?? BOND_YIELD_SOURCE;
     $estimate['bondYieldLatestDate'] = $series['latestDate'] ?? null;
     $estimate['bondYieldLatestRate'] = $series['latestRate'] ?? null;
-    $warnings = $partial ? ['Nogle rentekvartaler har manglende eller ikke publicerede måneder. Seneste tilgængelige rente er fremført for nye perioder og markeret med *; manglende historiske måneder indgår ikke i gennemsnittet.'] : [];
+    $estimate['bondYieldFallback'] = $fallback;
+    $warnings = isset($series['warnings']) && is_array($series['warnings']) ? $series['warnings'] : [];
+    if ($partial && !$fallback) {
+        $warnings[] = 'Nogle rentekvartaler har manglende eller ikke publicerede måneder. Seneste tilgængelige rente er fremført for nye perioder og markeret med *; manglende historiske måneder indgår ikke i gennemsnittet.';
+    }
+    if ($fallback && $warnings === []) {
+        $warnings[] = 'Renten vises som en flad illustrativ sats for alle perioder, ikke som historiske observationer.';
+    }
     return ['estimate' => $estimate, 'warnings' => $warnings];
 }
 
@@ -1095,9 +1165,9 @@ function httpGetJson(string $url, string $cacheKey, int $ttl = CACHE_TTL): array
     return httpJson('GET', $url, null, [], $cacheKey, $ttl);
 }
 
-function httpText(string $url, string $cacheKey, int $ttl): string
+function httpText(string $url, string $cacheKey, int $ttl, string $extension = 'csv'): string
 {
-    $cachePath = sys_get_temp_dir() . '/bolighist_' . $cacheKey . '.csv';
+    $cachePath = sys_get_temp_dir() . '/bolighist_' . $cacheKey . '.' . $extension;
     if ($ttl > 0 && is_file($cachePath) && (time() - filemtime($cachePath)) < $ttl) {
         $cached = file_get_contents($cachePath);
         if ($cached !== false && $cached !== '') {
@@ -1245,7 +1315,7 @@ function renderPage(): void
   .sale-baseline { background:#f8fafc; font-weight:600; }
   .estimate-note { color:#64748b; font-size:12px; line-height:1.5; margin:12px 0 0; }
   .table-scroll { overflow-x:auto; }
-  .estimate-table { min-width:1450px; }
+  .estimate-table { min-width:1600px; }
   .sale-calculator { margin-top:18px; padding-top:16px; border-top:1px solid #e2e8f0; }
   .sale-calculator label { display:block; font-size:14px; font-weight:600; margin-bottom:8px; }
   .sale-calculator-row { display:flex; gap:8px; align-items:stretch; max-width:560px; }
@@ -1272,7 +1342,7 @@ function renderPage(): void
 
   <div id="notice"></div>
   <div id="result"></div>
-  <footer>Adressedata og ejendomskoblinger: Klimadatastyrelsen via Bifrost, CC BY 4.0.<br>BBR- og salgsdata: Boliga. Boligas API er uofficielt og kan ændre sig.<br>Prisstatistik til estimater: Finance Denmark via Danmarks Statistik, StatBank (BM010/BM011).<br>Rente til scenarier: OECD via FRED, IRLTLT01DKM156N (10-årig dansk statsobligationsrente). Skatte- og rentekolonner er forenklede scenarier, ikke officielle beregninger.</footer>
+  <footer>Adressedata og ejendomskoblinger: Klimadatastyrelsen via Bifrost, CC BY 4.0.<br>BBR- og salgsdata: Boliga. Boligas API er uofficielt og kan ændre sig.<br>Prisstatistik til estimater: Finance Denmark via Danmarks Statistik, StatBank (BM010/BM011).<br>Rente til scenarier: OECD via FRED, IRLTLT01DKM156N, med Finance Denmarks korte DKK-realkreditrente som fallback. Skatte- og rentekolonner er forenklede scenarier, ikke officielle beregninger.</footer>
 </main>
 <script>
 "use strict";
@@ -1438,23 +1508,28 @@ function calculateScenario(estimate, salePrice) {
   const points = (Array.isArray(estimate && estimate.points) ? estimate.points : []).filter(p => periodMonth(p.period) != null);
   if (!points.length) return [];
   const baseline = points.find(p => p.kind === "sale");
-  const salePeriod = baseline ? baseline.period : null;
-  const startPeriod = salePeriod && periodMonth(salePeriod) > periodMonth("2015K1") ? salePeriod : "2015K1";
-  const startMonth = periodMonth(startPeriod);
-  const totalMonths = Math.max(0, periodMonth(points[points.length - 1].period) - startMonth);
+  const salePeriod = baseline ? baseline.period : points[0].period;
+  const saleStartMonth = periodMonth(salePeriod);
+  const taxStartPeriod = periodMonth(salePeriod) > periodMonth("2015K1") ? salePeriod : "2015K1";
+  const taxStartMonth = periodMonth(taxStartPeriod);
+  const finalMonth = periodMonth(points[points.length - 1].period);
+  const adjustmentTotalMonths = Math.max(0, finalMonth - saleStartMonth);
+  const finalEstimatedValue = numeric(points[points.length - 1].price);
   const enteredPrice = numeric(salePrice);
+  const validEnteredPrice = enteredPrice != null && enteredPrice > 0 ? enteredPrice : null;
   let accumulatedInterest = 0;
 
   return points.map(p => {
-    const monthDifference = periodMonth(p.period) - startMonth;
+    const adjustmentMonthDifference = periodMonth(p.period) - saleStartMonth;
+    const adjustmentMonths = adjustmentMonthDifference >= 0 ? adjustmentMonthDifference : null;
+    const monthDifference = periodMonth(p.period) - taxStartMonth;
     const months = monthDifference >= 0 ? monthDifference : null;
     const estimatedValue = numeric(p.price);
-    const validEnteredPrice = enteredPrice != null && enteredPrice > 0 ? enteredPrice : null;
-    const progress = months == null ? null : (totalMonths > 0 ? Math.min(1, months / totalMonths) : 0);
-    const adjustedValue = validEnteredPrice == null || estimatedValue == null || progress == null ? null : validEnteredPrice + (estimatedValue - validEnteredPrice) * progress;
+    const progress = adjustmentMonths == null ? null : (adjustmentTotalMonths > 0 ? Math.max(0, Math.min(1, adjustmentMonths / adjustmentTotalMonths)) : 0);
+    const adjustedValue = validEnteredPrice == null || finalEstimatedValue == null || progress == null ? null : validEnteredPrice + (finalEstimatedValue - validEnteredPrice) * progress;
     const estimatedTax = scenarioTax(estimatedValue);
     const adjustedTax = scenarioTax(adjustedValue);
-    const taxDifference = estimatedTax == null || adjustedTax == null ? null : estimatedTax - adjustedTax;
+    const taxDifference = months == null || estimatedTax == null || adjustedTax == null ? null : estimatedTax - adjustedTax;
     const rate = numeric(p.bondYield);
     let interest = null;
     let compoundInterest = null;
@@ -1469,9 +1544,9 @@ function calculateScenario(estimate, salePrice) {
       }
     }
     return {
-      ...p, months, adjustedValue, estimatedTax, adjustedTax, taxDifference,
+      ...p, months, adjustmentMonths, adjustedValue, estimatedTax, adjustedTax, taxDifference,
       interest, compoundInterest, accumulatedInterest: accumulated,
-      bondYieldPartial: Boolean(p.bondYieldPartial)
+      bondYieldPartial: Boolean(p.bondYieldPartial), bondYieldFallback: Boolean(p.bondYieldFallback)
     };
   });
 }
@@ -1486,6 +1561,7 @@ function scenarioRowsHtml(estimate, salePrice) {
       <td class="num">${area == null ? "-" : esc(fmt(Math.round(area)))}</td>
       <td class="num">${esc(fmtPct(p.bondYield))}${p.bondYieldPartial ? "*" : ""}</td>
       <td class="num">${p.months == null ? "-" : esc(fmt(p.months))}</td>
+      <td class="num">${p.adjustmentMonths == null ? "-" : esc(fmt(p.adjustmentMonths))}</td>
       <td class="num">${esc(fmtScenarioKr(p.adjustedValue))}</td>
       <td class="num">${esc(fmtScenarioKr(p.estimatedTax))}</td>
       <td class="num">${esc(fmtScenarioKr(p.adjustedTax))}</td>
@@ -1557,15 +1633,15 @@ function render(title, data) {
         <dt>Boligkategori</dt><dd>${esc(estimate.category)}</dd>
         <dt>Kilde</dt><dd>Finance Denmark / StatBank ${esc(estimate.table)}</dd>
         <dt>Rentekilde</dt><dd>${esc(estimate.bondYieldSource || "Ikke tilgængelig")}</dd>
-        <dt>Seneste renteobservation</dt><dd>${esc(estimate.bondYieldLatestDate || "-")}</dd>
+        <dt>Rentedato / uge</dt><dd>${esc(estimate.bondYieldLatestDate || "-")}</dd>
       </dl>
       <div class="table-scroll"><table class="estimate-table">
-        <thead><tr><th>Periode</th><th class="num">Pris / estimat</th><th class="num">Ændring</th><th class="num">Område kr./m²</th><th class="num">Statsobligationsrente p.a.</th><th class="num">Måneder</th><th class="num">Justeret værdi</th><th class="num">Skat af estimat</th><th class="num">Skat af justeret værdi</th><th class="num">Skatteforskel</th><th class="num">Rente af skatteforskel</th><th class="num">Akkumuleret rente (renters rente)</th></tr></thead>
+        <thead><tr><th>Periode</th><th class="num">Pris / estimat</th><th class="num">Ændring</th><th class="num">Område kr./m²</th><th class="num">Rente p.a.</th><th class="num">Måneder (skat)</th><th class="num">Måneder siden salg</th><th class="num">Justeret værdi</th><th class="num">Skat af estimat</th><th class="num">Skat af justeret værdi</th><th class="num">Skatteforskel</th><th class="num">Rente af skatteforskel</th><th class="num">Akkumuleret rente (renters rente)</th></tr></thead>
         <tbody id="estimate-rows">${scenarioRowsHtml(estimate, activeSalePrice)}</tbody>
       </table></div>
       <p class="estimate-note">Prisestimat: seneste salgspris × områdets gennemsnitlige realiserede kr./m² i målperioden ÷ områdets kr./m² i salgskvartalet. Afsluttede år vises med K4, og det seneste år bruger seneste publicerede kvartal.</p>
-      <p class="estimate-note">Måneder regnes fra udgangen af det seneste af K1 2015 og salgskvartalet til udgangen af hver række. K2 2018 til K4 2018 giver 6 måneder. Rækker før start vises uden scenariefelter. Justeret værdi = indtastet salgspris + (pris/estimat − indtastet salgspris) × måneder ÷ måneder i seneste række.</p>
-      <p class="estimate-note">Renten er kvartalsgennemsnittet af de månedlige observationer. Skat = 0,51% af værdien op til 11.500.000 kr. + 1,4% af den del, der overstiger grænsen. Skatteforskel = skat af estimat − skat af justeret værdi. Med r som årsrenten omregnet fra procent til decimaltal (3,08% = 0,0308): Rente af skatteforskel = skatteforskel × r × måneder/12. Akkumuleret rente er summen af hver rækkes skatteforskel × ((1 + r/12)^måneder − 1), altså månedlig renters rente. * markerer kvartaler med fremførte eller manglende rentemålinger; negative renter kan give negative beløb.</p>
+      <p class="estimate-note">Måneder siden salg regnes fra udgangen af salgskvartalet til udgangen af hver række. Justeret værdi = indtastet salgspris + (slutestimat − indtastet salgspris) × måneder siden salg ÷ måneder fra salg til seneste række. Der lægges derfor lidt til allerede i første år: Ved K1-salg og 240 måneder bliver første K4 justeret med 9/240 × forskellen og næste K4 med (9+12)/240 × forskellen. Måneder (skat), skatteforskel og renter starter derimod ved udgangen af det seneste af K1 2015 og salgskvartalet; før dette vises skatteforskellen som -. K2 2018 til K4 2018 giver 6 skattemåneder.</p>
+      <p class="estimate-note">Renten er kvartalsgennemsnittet af de månedlige observationer, medmindre kilden viser en flad illustrativ fallback. Skat = 0,51% af værdien op til 11.500.000 kr. + 1,4% af den del, der overstiger grænsen. Skatteforskel = skat af estimat − skat af justeret værdi. Med r som årsrenten omregnet fra procent til decimaltal (3,08% = 0,0308): Rente af skatteforskel = skatteforskel × r × måneder/12. Akkumuleret rente er summen af hver rækkes skatteforskel × ((1 + r/12)^måneder − 1), altså månedlig renters rente. * markerer fremførte, manglende eller illustrative renteværdier; negative renter kan give negative beløb.</p>
       <p class="estimate-disclaimer"><strong>Forenklet scenarie – ikke en officiel skatte- eller låneberegning.</strong> Skattefelterne bruger den valgte model på hele værdien med grænsen 11.500.000 kr. og ikke de officielle regler om bl.a. 80% beskatningsgrundlag og årlige progressionsgrænser. Estimaterne er heller ikke ejendomsvurderinger og tager ikke højde for renoveringer, vedligeholdelse, stand, ændringer af ejendommen eller andre ejendomsspecifikke forhold.</p>
     </div>` : ""}
   `;
