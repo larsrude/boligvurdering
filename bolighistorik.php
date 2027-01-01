@@ -2773,7 +2773,7 @@ function renderPage(): void
 <style>
   :root { font-family: Inter, system-ui, sans-serif; color:#111827; background:#f1f5f9; }
   * { box-sizing:border-box; } body { margin:0; }
-  main { max-width:1400px; margin:0 auto; padding:32px 20px 80px; }
+  main { width:100%; max-width:1400px; margin:0 auto; padding:32px 20px 80px; }
   h1 { font-size:26px; margin:0 0 4px; }
   .sub { color:#64748b; margin:0 0 24px; font-size:14px; }
   .search { position:relative; }
@@ -2787,7 +2787,7 @@ function renderPage(): void
   .notice { padding:12px 14px; border-radius:10px; font-size:13px; margin-bottom:20px; line-height:1.5; background:#dbeafe; color:#1e3a8a; }
   .notice.error { background:#fee2e2; color:#7f1d1d; }
   .notice.warning { background:#fef3c7; color:#78350f; }
-  .card { background:#fff; border:1px solid #e2e8f0; border-radius:12px; padding:20px; margin-bottom:16px; }
+  .card { min-width:0; background:#fff; border:1px solid #e2e8f0; border-radius:12px; padding:20px; margin-bottom:16px; }
   .card h2 { font-size:17px; margin:0 0 12px; }
   table { width:100%; border-collapse:collapse; font-size:14px; }
   th { text-align:left; color:#64748b; font-weight:600; padding:8px; border-bottom:2px solid #e2e8f0; white-space:nowrap; }
@@ -2800,8 +2800,10 @@ function renderPage(): void
   .estimate-disclaimer { background:#fff7ed; color:#9a3412; border-radius:8px; padding:10px 12px; font-size:12px; line-height:1.5; margin:14px 0 0; }
   .sale-baseline { background:#f8fafc; font-weight:600; }
   .estimate-note { color:#64748b; font-size:12px; line-height:1.5; margin:12px 0 0; }
-  .table-scroll { overflow-x:auto; }
-  .estimate-table { min-width:1600px; }
+  .table-scroll { max-width:100%; overflow-x:auto; }
+  .estimate-table { min-width:1050px; font-size:12px; }
+  .estimate-table th, .estimate-table td { padding:6px 4px; }
+  .estimate-table th { white-space:normal; line-height:1.25; }
   .sale-calculator { margin-top:18px; padding-top:16px; border-top:1px solid #e2e8f0; }
   .sale-calculator label { display:block; font-size:14px; font-weight:600; margin-bottom:8px; }
   .sale-calculator-row { display:flex; gap:8px; align-items:stretch; max-width:560px; }
@@ -2809,6 +2811,24 @@ function renderPage(): void
   .sale-calculator-row button { flex:0 0 auto; border:0; border-radius:10px; padding:10px 18px; background:#2563eb; color:#fff; font-weight:600; cursor:pointer; }
   .sale-calculator-row button:hover { background:#1d4ed8; }
   .input-error { color:#b91c1c; }
+  @media (max-width:1100px) {
+    .estimate-table { min-width:0; }
+    .estimate-table thead { display:none; }
+    .estimate-table, .estimate-table tbody, .estimate-table tr, .estimate-table td { display:block; width:100%; }
+    .estimate-table tr { margin-bottom:12px; border:1px solid #e2e8f0; border-radius:8px; overflow:hidden; }
+    .estimate-table td { display:flex; justify-content:space-between; align-items:baseline; gap:16px; padding:7px 10px; text-align:right; white-space:normal; }
+    .estimate-table td::before { content:attr(data-label); flex:0 1 50%; color:#64748b; font-weight:600; text-align:left; }
+    .estimate-table td.num { text-align:right; }
+    .estimate-table td:first-child { background:#f8fafc; font-weight:700; }
+  }
+  @media (max-width:600px) {
+    main { padding:20px 12px 48px; }
+    .card { padding:14px; }
+    .kv { grid-template-columns:1fr; gap:2px; }
+    .kv dd { margin-bottom:8px; }
+    .sale-calculator-row { flex-direction:column; }
+    .sale-calculator-row button { width:100%; }
+  }
   footer { color:#64748b; font-size:12px; margin-top:24px; line-height:1.6; }
 </style>
 </head>
@@ -3003,7 +3023,8 @@ function calculateScenario(estimate, salePrice) {
   const validRegisteredSalePrice = registeredSalePrice != null && registeredSalePrice > 0 ? registeredSalePrice : null;
   const enteredPrice = numeric(salePrice);
   const validEnteredPrice = enteredPrice != null && enteredPrice > 0 ? enteredPrice : null;
-  let accumulatedInterest = 0;
+  let previousAccumulated = 0;
+  let previousAccumulationMonth = null;
 
   return points.map(p => {
     const currentPeriodMonth = periodMonth(p.period);
@@ -3019,20 +3040,18 @@ function calculateScenario(estimate, salePrice) {
     const taxDifference = months == null || estimatedTax == null || adjustedTax == null ? null : adjustedTax - estimatedTax;
     const rate = numeric(p.bondYield);
     let interest = null;
-    let compoundInterest = null;
+    let interestMonths = null;
     let accumulated = null;
     if (months != null && taxDifference != null && rate != null) {
-      interest = taxDifference * (rate / 100) * months / 12;
-      const monthlyBase = 1 + rate / 100 / 12;
-      if (monthlyBase > 0) {
-        compoundInterest = taxDifference * (Math.pow(monthlyBase, months) - 1);
-        accumulatedInterest += compoundInterest;
-        accumulated = accumulatedInterest;
-      }
+      interestMonths = previousAccumulationMonth == null ? months : Math.max(0, currentPeriodMonth - previousAccumulationMonth);
+      interest = (taxDifference + previousAccumulated) * (rate / 100) * interestMonths / 12;
+      accumulated = previousAccumulated + taxDifference + interest;
+      previousAccumulated = accumulated;
+      previousAccumulationMonth = currentPeriodMonth;
     }
     return {
       ...p, months, adjustmentMonths, adjustedValue, estimatedTax, adjustedTax, taxDifference,
-      interest, compoundInterest, accumulatedInterest: accumulated,
+      interest, interestMonths, accumulated,
       bondYieldPartial: Boolean(p.bondYieldPartial), bondYieldFallback: Boolean(p.bondYieldFallback)
     };
   });
@@ -3042,19 +3061,19 @@ function scenarioRowsHtml(estimate, salePrice) {
   return calculateScenario(estimate, salePrice).map(p => {
     const area = numeric(p.areaSqmPrice);
     return `<tr class="${p.kind === "sale" ? "sale-baseline" : ""}">
-      <td>${esc(fmtPeriod(p.period))}${p.kind === "sale" ? " (registreret salg)" : ""}</td>
-      <td class="num">${esc(fmtKr(p.price))}</td>
-      <td class="num">${p.changePercent != null ? esc(fmt(p.changePercent) + " %") : "-"}</td>
-      <td class="num">${area == null ? "-" : esc(fmt(Math.round(area)))}</td>
-      <td class="num">${esc(fmtPct(p.bondYield))}${p.bondYieldPartial ? "*" : ""}</td>
-      <td class="num">${p.months == null ? "-" : esc(fmt(p.months))}</td>
-      <td class="num">${p.adjustmentMonths == null ? "-" : esc(fmt(p.adjustmentMonths))}</td>
-      <td class="num">${esc(fmtScenarioKr(p.adjustedValue))}</td>
-      <td class="num">${esc(fmtScenarioKr(p.estimatedTax))}</td>
-      <td class="num">${esc(fmtScenarioKr(p.adjustedTax))}</td>
-      <td class="num">${esc(fmtScenarioKr(p.taxDifference))}</td>
-      <td class="num">${esc(fmtScenarioKr(p.interest))}</td>
-      <td class="num">${esc(fmtScenarioKr(p.accumulatedInterest))}</td>
+      <td data-label="Periode">${esc(fmtPeriod(p.period))}${p.kind === "sale" ? " (registreret salg)" : ""}</td>
+      <td class="num" data-label="Pris / estimat">${esc(fmtKr(p.price))}</td>
+      <td class="num" data-label="Ændring">${p.changePercent != null ? esc(fmt(p.changePercent) + " %") : "-"}</td>
+      <td class="num" data-label="Område kr./m²">${area == null ? "-" : esc(fmt(Math.round(area)))}</td>
+      <td class="num" data-label="Rente">${esc(fmtPct(p.bondYield))}${p.bondYieldPartial ? "*" : ""}</td>
+      <td class="num" data-label="Måneder (skat)">${p.months == null ? "-" : esc(fmt(p.months))}</td>
+      <td class="num" data-label="Måneder (salg)">${p.adjustmentMonths == null ? "-" : esc(fmt(p.adjustmentMonths))}</td>
+      <td class="num" data-label="Justeret værdi">${esc(fmtScenarioKr(p.adjustedValue))}</td>
+      <td class="num" data-label="Skat af estimat">${esc(fmtScenarioKr(p.estimatedTax))}</td>
+      <td class="num" data-label="Skat af justeret værdi">${esc(fmtScenarioKr(p.adjustedTax))}</td>
+      <td class="num" data-label="Skatteforskel">${esc(fmtScenarioKr(p.taxDifference))}</td>
+      <td class="num" data-label="Rente">${esc(fmtScenarioKr(p.interest))}</td>
+      <td class="num" data-label="Akkumuleret">${esc(fmtScenarioKr(p.accumulated))}</td>
     </tr>`;
   }).join("");
 }
@@ -3123,12 +3142,12 @@ function render(title, data) {
         <dt>Seneste renteuge</dt><dd>${esc(estimate.bondYieldLatestDate || "-")}</dd>
       </dl>
       <div class="table-scroll"><table class="estimate-table">
-        <thead><tr><th>Periode</th><th class="num">Pris / estimat</th><th class="num">Ændring</th><th class="num">Område kr./m²</th><th class="num">Årsgennemsnit p.a.</th><th class="num">Måneder (skat)</th><th class="num">Måneder siden salg</th><th class="num">Justeret værdi</th><th class="num">Skat af estimat</th><th class="num">Skat af justeret værdi</th><th class="num">Skatteforskel (justeret − estimat)</th><th class="num">Rente af skatteforskel</th><th class="num">Akkumuleret rente (renters rente)</th></tr></thead>
+        <thead><tr><th>Periode</th><th class="num">Pris / estimat</th><th class="num">Ændring</th><th class="num">Område kr./m²</th><th class="num">Rente</th><th class="num">Måneder (skat)</th><th class="num">Måneder (salg)</th><th class="num">Justeret værdi</th><th class="num">Skat af estimat</th><th class="num">Skat af justeret værdi</th><th class="num">Skatteforskel</th><th class="num">Rente</th><th class="num">Akkumuleret</th></tr></thead>
         <tbody id="estimate-rows">${scenarioRowsHtml(estimate, activeSalePrice)}</tbody>
       </table></div>
       <p class="estimate-note">Prisestimat: seneste salgspris × områdets gennemsnitlige realiserede kr./m² i målperioden ÷ områdets kr./m² i salgskvartalet. Afsluttede år vises med K4, og det seneste år bruger seneste publicerede kvartal.</p>
       <p class="estimate-note">Måneder siden salg regnes fra udgangen af salgskvartalet til udgangen af hver række. Justeret værdi = registreret salgspris + (indtastet slutpris − registreret salgspris) × måneder siden salg ÷ måneder fra salg til seneste række. Den registrerede salgspris er startværdien, og den indtastede pris er slutværdien. Ved K2-salg i april 2006 og 240 måneder bliver tillægget 6/240 × forskellen i 2006K4 og 18/240 × forskellen i 2007K4. For salg før 2015 regnes hele 2015 som 12 skattemåneder; ved senere salg starter skattemånederne ved udgangen af salgskvartalet. Før 2015 vises skatteforskellen som -.</p>
-      <p class="estimate-note">Renten er årsgennemsnittet af Finans Danmarks ugentlige korte DKK-realkreditobligationer, så alle kvartaler i samme år bruger samme sats. Skat = 0,51% af værdien op til 11.500.000 kr. + 1,4% af den del, der overstiger grænsen. Skatteforskel = skat af justeret værdi − skat af estimat. Med r som årsrenten omregnet fra procent til decimaltal (3,08% = 0,0308): Rente af skatteforskel = skatteforskel × r × måneder/12. Akkumuleret rente er summen af hver rækkes skatteforskel × ((1 + r/12)^måneder − 1), altså månedlig renters rente. * markerer delvise renteår eller fremførte satser; negative renter og fortegn følger beregningen.</p>
+      <p class="estimate-note">Renten er årsgennemsnittet af Finans Danmarks ugentlige korte DKK-realkreditobligationer, så alle kvartaler i samme år bruger samme sats. Skat = 0,51% af værdien op til 11.500.000 kr. + 1,4% af den del, der overstiger grænsen. Skatteforskel = skat af justeret værdi − skat af estimat. Med r som årsrenten omregnet fra procent til decimaltal og m som måneder siden forrige beregnede række: Rente = (skatteforskel + forrige akkumulerede værdi) × r × m/12. For første række er m månederne fra skattestart. Akkumuleret = forrige akkumulerede værdi + skatteforskel + rente. Renten beregnes derfor både af den aktuelle forskel og det tidligere akkumulerede beløb. Forskelle på 1.000 og 2.000 kr. med renter på 1% og 3% giver renter på 10 og 90,30 kr. og akkumulerede værdier på 1.010 og 3.100,30 kr. * markerer delvise renteår eller fremførte satser; negative renter og fortegn følger beregningen.</p>
       <p class="estimate-disclaimer"><strong>Forenklet scenarie – ikke en officiel skatte- eller låneberegning.</strong> Skattefelterne bruger den valgte model på hele værdien med grænsen 11.500.000 kr. og ikke de officielle regler om bl.a. 80% beskatningsgrundlag og årlige progressionsgrænser. Estimaterne er heller ikke ejendomsvurderinger og tager ikke højde for renoveringer, vedligeholdelse, stand, ændringer af ejendommen eller andre ejendomsspecifikke forhold.</p>
     </div>` : ""}
   `;
