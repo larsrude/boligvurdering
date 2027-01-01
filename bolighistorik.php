@@ -2916,9 +2916,10 @@ let activeEstimate = null, activeSalePrice = null, activeSaleSource = "";
 
 const esc = value => String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[ch]));
 const fmt = n => n == null || n === "" ? "-" : new Intl.NumberFormat("da-DK").format(n);
-const fmtKr = n => n == null || n === "" ? "-" : new Intl.NumberFormat("da-DK").format(n) + " kr.";
-const fmtScenarioKr = n => n == null || n === "" || !Number.isFinite(Number(n)) ? "-" : new Intl.NumberFormat("da-DK", { maximumFractionDigits: 2 }).format(Number(n)) + " kr.";
-const fmtPct = n => n == null || n === "" || !Number.isFinite(Number(n)) ? "-" : new Intl.NumberFormat("da-DK", { minimumFractionDigits: 2, maximumFractionDigits: 3 }).format(Number(n)) + " %";
+const fmtAmount = n => n == null || n === "" || !Number.isFinite(Number(n)) ? "-" : new Intl.NumberFormat("da-DK", { maximumFractionDigits: 0 }).format(Number(n));
+const fmtKr = n => n == null || n === "" || !Number.isFinite(Number(n)) ? "-" : fmtAmount(n) + " kr.";
+const fmtScenarioKr = n => n == null || n === "" || !Number.isFinite(Number(n)) ? "-" : fmtAmount(n) + " kr.";
+const fmtPct = n => n == null || n === "" || !Number.isFinite(Number(n)) ? "-" : new Intl.NumberFormat("da-DK", { minimumFractionDigits: 1, maximumFractionDigits: 1 }).format(Number(n)) + " %";
 const fmtPeriod = period => String(period || "").replace(/^(\d{4})K([1-4])$/, "$1 K$2");
 const numeric = value => value == null || value === "" || !Number.isFinite(Number(value)) ? null : Number(value);
 
@@ -3119,7 +3120,7 @@ function scenarioRowsHtml(estimate, salePrice) {
     return `<tr class="${p.kind === "sale" ? "sale-baseline" : ""}">
       <td data-label="Periode">${esc(fmtPeriod(p.period))}${p.kind === "sale" ? " (registreret salg)" : ""}</td>
       <td class="num" data-label="Pris / estimat">${esc(fmtKr(p.price))}</td>
-      <td class="num" data-label="Ændring">${p.changePercent != null ? esc(fmt(p.changePercent) + " %") : "-"}</td>
+      <td class="num" data-label="Ændring">${p.changePercent != null ? esc(fmtPct(p.changePercent)) : "-"}</td>
       <td class="num" data-label="Område kr./m²">${area == null ? "-" : esc(fmt(Math.round(area)))}</td>
       <td class="num" data-label="Rente">${esc(fmtPct(p.bondYield))}${p.bondYieldPartial ? "*" : ""}</td>
       <td class="num" data-label="Måneder (skat)">${p.months == null ? "-" : esc(fmt(p.months))}</td>
@@ -3167,7 +3168,7 @@ function render(title, data) {
       <form id="sale-calculator" class="sale-calculator">
         <label for="sale-price">Salgspris til beregning (kr.)</label>
         <div class="sale-calculator-row">
-          <input id="sale-price" name="salePrice" type="text" inputmode="decimal" value="${esc(activeSalePrice == null ? "" : fmt(activeSalePrice))}" placeholder="Fx 7.500.000">
+          <input id="sale-price" name="salePrice" type="text" inputmode="decimal" value="${esc(activeSalePrice == null ? "" : fmtAmount(activeSalePrice))}" placeholder="Fx 7.500.000">
           <button type="submit">Beregn</button>
         </div>
         <p class="estimate-note" id="calculation-summary">${esc(salePriceSummary(activeSalePrice, activeSaleSource))}</p>
@@ -3182,7 +3183,7 @@ function render(title, data) {
           <td class="num">${esc(fmtKr(s.pris))}</td>
           <td class="num">${s.krM2 != null ? esc(fmt(Math.round(s.krM2))) : "-"}</td>
           <td>${esc(s.type || "-")}</td>
-          <td class="num">${s.aendring != null ? esc(String(s.aendring).replace(".", ",") + " %") : "-"}</td>
+          <td class="num">${s.aendring != null ? esc(fmtPct(s.aendring)) : "-"}</td>
         </tr>`).join("")}</tbody>
       </table></div>` : `<p>Ingen registrerede salg.</p>`}
     </div>
@@ -3203,7 +3204,7 @@ function render(title, data) {
       </table></div>
       <p class="estimate-note">Prisestimat: seneste salgspris × områdets gennemsnitlige realiserede kr./m² i målperioden ÷ områdets kr./m² i salgskvartalet. Afsluttede år vises med K4, og det seneste år bruger seneste publicerede kvartal.</p>
       <p class="estimate-note">Måneder siden salg regnes fra udgangen af salgskvartalet til udgangen af hver række. Justeret værdi = registreret salgspris + (indtastet slutpris − registreret salgspris) × måneder siden salg ÷ måneder fra salg til seneste række. Den registrerede salgspris er startværdien, og den indtastede pris er slutværdien. Ved K2-salg i april 2006 og 240 måneder bliver tillægget 6/240 × forskellen i 2006K4 og 18/240 × forskellen i 2007K4. For salg før 2015 regnes hele 2015 som 12 skattemåneder; ved senere salg starter skattemånederne ved udgangen af salgskvartalet. Før 2015 vises skatteforskellen som -.</p>
-      <p class="estimate-note">Renten er årsgennemsnittet af Finans Danmarks ugentlige korte DKK-realkreditobligationer, så alle kvartaler i samme år bruger samme sats. Skat = 0,51% af værdien op til 11.500.000 kr. + 1,4% af den del, der overstiger grænsen. Skatteforskel = skat af justeret værdi − skat af estimat. Med r som årsrenten omregnet fra procent til decimaltal og m som måneder siden forrige beregnede række: Rente = (skatteforskel + forrige akkumulerede værdi) × r × m/12. For første række er m månederne fra skattestart. Akkumuleret = forrige akkumulerede værdi + skatteforskel + rente. Renten beregnes derfor både af den aktuelle forskel og det tidligere akkumulerede beløb. Forskelle på 1.000 og 2.000 kr. med renter på 1% og 3% giver renter på 10 og 90,30 kr. og akkumulerede værdier på 1.010 og 3.100,30 kr. * markerer delvise renteår eller fremførte satser; negative renter og fortegn følger beregningen.</p>
+      <p class="estimate-note">Renten er årsgennemsnittet af Finans Danmarks ugentlige korte DKK-realkreditobligationer, så alle kvartaler i samme år bruger samme sats. Skat = 0,51% af værdien op til 11.500.000 kr. + 1,4% af den del, der overstiger grænsen. Skatteforskel = skat af justeret værdi − skat af estimat. Med r som årsrenten omregnet fra procent til decimaltal og m som måneder siden forrige beregnede række: Rente = (skatteforskel + forrige akkumulerede værdi) × r × m/12. For første række er m månederne fra skattestart. Akkumuleret = forrige akkumulerede værdi + skatteforskel + rente. Renten beregnes derfor både af den aktuelle forskel og det tidligere akkumulerede beløb. Forskelle på 1.000 og 2.000 kr. med renter på 1% og 3% giver efter afrunding renter på 10 og 90 kr. og akkumulerede værdier på 1.010 og 3.100 kr. Procentværdier i tabellerne vises med én decimal, og beløb afrundes til nærmeste hele krone; beregningerne bruger de underliggende uafrundede værdier. * markerer delvise renteår eller fremførte satser; negative renter og fortegn følger beregningen.</p>
       <p class="estimate-disclaimer"><strong>Forenklet scenarie – ikke en officiel skatte- eller låneberegning.</strong> Skattefelterne bruger den valgte model på hele værdien med grænsen 11.500.000 kr. og ikke de officielle regler om bl.a. 80% beskatningsgrundlag og årlige progressionsgrænser. Estimaterne er heller ikke ejendomsvurderinger og tager ikke højde for renoveringer, vedligeholdelse, stand, ændringer af ejendommen eller andre ejendomsspecifikke forhold.</p>
     </div>` : ""}
   `;
