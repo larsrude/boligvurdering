@@ -1,7 +1,7 @@
 <?php
 /**
  * bolighistorik.php – adresseautocomplete og ejendomsdata via Bifrost
- * + BBR, salgshistorik og vurderinger via Boliga.
+ * + BBR og salgshistorik via Boliga.
  *
  * Indhold:
  *   ?action=page              -> HTML-siden (default)
@@ -22,8 +22,11 @@ ini_set('display_errors', '0');
 const BIFROST_BASE = 'https://bifrost.dataforsyningen.dk';
 const BOLIGA_BASE  = 'https://api.boliga.dk/api/v2';
 const STATBANK_BASE = 'https://api.statbank.dk/v1/s20';
+const BOND_YIELD_URL = 'https://fred.stlouisfed.org/graph/fredgraph.csv?id=IRLTLT01DKM156N';
+const BOND_YIELD_SOURCE = 'OECD via FRED, IRLTLT01DKM156N (10-årig dansk statsobligationsrente)';
 const CACHE_TTL    = 3600;
 const STATBANK_CACHE_TTL = 21600;
+const BOND_YIELD_CACHE_TTL = 86400;
 const UA           = 'Boligvurdering/2.0';
 // -----------------------------------------------------------------
 
@@ -156,7 +159,7 @@ function handleHistory(): void
         } elseif (count($matchesById) > 1) {
             $warnings[] = 'Boliga fandt flere enheder på adressen. Vælg en adresse med etage og dør for at se BBR- og salgsdata.';
         } else {
-            $warnings[] = 'Ingen entydig Boliga-adresse blev fundet; BBR-, salgs- og vurderingsdata er derfor ikke vist.';
+            $warnings[] = 'Ingen entydig Boliga-adresse blev fundet; BBR- og salgsdata er derfor ikke vist.';
         }
     } catch (Throwable $e) {
         $warnings[] = 'Boliga-data kunne ikke hentes: ' . $e->getMessage();
@@ -164,6 +167,7 @@ function handleHistory(): void
 
     $bbr = is_array($boliga['bbr'] ?? null) ? $boliga['bbr'] : [];
     $sold = is_array($boliga['sold'] ?? null) ? $boliga['sold'] : [];
+    $forSalePrice = activeListingPrice(is_array($boliga) ? $boliga : []);
     $building = nestedArray($bbr['buildingInfo'] ?? []);
     $unit = nestedArray($bbr['unitInfo'] ?? []);
     $primaryProperty = $properties[0] ?? [];
@@ -197,6 +201,18 @@ function handleHistory(): void
         }
     }
 
+    if ($priceEstimate !== null) {
+        try {
+            $bondResult = addBondYieldsToEstimate($priceEstimate, bondYieldSeries());
+            $priceEstimate = $bondResult['estimate'];
+            $warnings = array_merge($warnings, $bondResult['warnings']);
+        } catch (Throwable $e) {
+            $priceEstimate['bondYieldSource'] = BOND_YIELD_SOURCE;
+            $priceEstimate['bondYieldUnavailable'] = true;
+            $warnings[] = 'Renten på danske statsobligationer kunne ikke hentes; rentekolonnerne vises uden beregning: ' . $e->getMessage();
+        }
+    }
+
     respondJson([
         'found'     => $properties !== [] || $boliga !== null,
         'ouId'      => $ouId,
@@ -214,6 +230,7 @@ function handleHistory(): void
         'properties' => $properties,
         'sales'      => $sales,
         'priceEstimate' => $priceEstimate,
+        'forSalePrice' => $forSalePrice,
         'valuations' => normalizeValuations($valuationsRaw),
         'warnings'  => $warnings,
     ]);
@@ -386,6 +403,114 @@ function nestedArray($value): array
     return isset($value[0]) && is_array($value[0]) ? $value[0] : $value;
 }
 
+function arrayPath(array $data, array $path)
+{
+    $value = $data;
+    foreach ($path as $key) {
+        if (!is_array($value) || !array_key_exists($key, $value)) {
+            return null;
+        }
+        $value = $value[$key];
+    }
+    return $value;
+}
+
+function listingIsActive(array $listing): bool
+{
+    foreach (['isActive', 'active', 'isForSale', 'forSale', 'isOnMarket', 'onMarket'] as $key) {
+        if (!array_key_exists($key, $listing)) {
+            continue;
+        }
+        $value = $listing[$key];
+        if ($value === true || $value === 1 || $value === '1') {
+            return true;
+        }
+        if (is_string($value) && in_array(mb_strtolower(trim($value)), ['true', 'active', 'for sale', 'til salg', 'yes'], true)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function listingHasActiveFlag(array $listing): bool
+{
+    foreach (['isActive', 'active', 'isForSale', 'forSale', 'isOnMarket', 'onMarket'] as $key) {
+        if (array_key_exists($key, $listing)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+function findListingPrice($value, int $depth = 0): ?float
+{
+    if ($depth > 6 || !is_array($value)) {
+        return null;
+    }
+    foreach (['listPrice', 'listingPrice', 'askingPrice', 'currentPrice', 'priceDKK', 'priceAmount', 'price', 'pris'] as $key) {
+        if (isset($value[$key]) && is_numeric($value[$key]) && (float)$value[$key] > 0) {
+            return (float)$value[$key];
+        }
+    }
+    foreach ($value as $key => $child) {
+        if (!is_array($child) || in_array((string)$key, ['sales', 'salesInfos', 'previousListings', 'evaluationInfos', 'valuations', 'sold', 'history', 'priceHistory', 'bbr'], true)) {
+            continue;
+        }
+        $price = findListingPrice($child, $depth + 1);
+        if ($price !== null) {
+            return $price;
+        }
+    }
+    return null;
+}
+
+function activeListingPrice(array $boliga): ?float
+{
+    $paths = [
+        ['currentEstate'], ['currentListing'], ['activeListing'], ['activeEstate'],
+        ['sold', 'currentEstate'], ['sold', 'currentListing'], ['sold', 'activeListing'],
+        ['bbr', 'currentEstate'], ['estate'], ['listing'],
+    ];
+    $sold = isset($boliga['sold']) && is_array($boliga['sold']) ? $boliga['sold'] : [];
+    $soldActive = listingIsActive($sold);
+    $parentActive = listingIsActive($boliga);
+    $lastListingPrice = isset($boliga['lastListingPrice']) && is_numeric($boliga['lastListingPrice']) && (float)$boliga['lastListingPrice'] > 0 ? (float)$boliga['lastListingPrice'] : null;
+    foreach ($paths as $path) {
+        $candidate = arrayPath($boliga, $path);
+        if (!is_array($candidate)) {
+            continue;
+        }
+        $rows = isset($candidate[0]) && is_array($candidate[0]) ? $candidate : [$candidate];
+        foreach ($rows as $row) {
+            if (!is_array($row)) {
+                continue;
+            }
+            $candidateActive = listingIsActive($row);
+            if (listingHasActiveFlag($row) && !$candidateActive) {
+                continue;
+            }
+            $leaf = $path[count($path) - 1];
+            $implicitActive = in_array($leaf, ['currentListing', 'activeListing', 'activeEstate'], true);
+            $currentEstate = $leaf === 'currentEstate' && ($candidateActive || $soldActive || $parentActive);
+            if (!$implicitActive && !$currentEstate && !$candidateActive) {
+                continue;
+            }
+            $price = findListingPrice($row);
+            if ($price === null) {
+                $price = $lastListingPrice;
+            }
+            if ($price !== null) {
+                return $price;
+            }
+        }
+    }
+    if ($soldActive) {
+        $price = findListingPrice($sold);
+        return $price ?? $lastListingPrice;
+    }
+    return null;
+}
+
 function featureTypeName(string $kind): string
 {
     $map = [
@@ -521,6 +646,93 @@ function statbankAreaSeries(string $table, string $areaVariable, string $areaCod
         'Content-Type: application/json',
     ], $cacheKey, STATBANK_CACHE_TTL);
     return parseStatbankSeries($response, $areaVariable, $areaCode, $categoryCode);
+}
+
+function bondYieldSeries(): array
+{
+    $csv = httpText(BOND_YIELD_URL, 'bond_yield_' . hash('sha256', BOND_YIELD_URL), BOND_YIELD_CACHE_TTL);
+    return parseBondYieldCsv($csv);
+}
+
+function parseBondYieldCsv(string $csv): array
+{
+    $rates = [];
+    $latestDate = null;
+    $latestRate = null;
+    $csv = preg_replace('/^\xEF\xBB\xBF/', '', $csv) ?? $csv;
+    foreach (preg_split('/\r\n|\r|\n/', trim($csv)) ?: [] as $line) {
+        $columns = str_getcsv($line, ',', '"', '\\');
+        if (count($columns) < 2) {
+            continue;
+        }
+        $date = trim($columns[0]);
+        $value = trim($columns[1]);
+        if (!preg_match('/^\d{4}-\d{2}-\d{2}$/', $date) || !is_numeric($value)) {
+            continue;
+        }
+        $month = substr($date, 0, 7);
+        $rate = (float)$value;
+        $rates[$month] = $rate;
+        if ($latestDate === null || $month > $latestDate) {
+            $latestDate = $month;
+            $latestRate = $rate;
+        }
+    }
+    if ($rates === [] || $latestDate === null || $latestRate === null) {
+        throw new RuntimeException('Rentefeedet indeholder ingen brugbare observationer.', 502);
+    }
+    return ['rates' => $rates, 'latestDate' => $latestDate, 'latestRate' => $latestRate];
+}
+
+function bondYieldForPeriod(array $series, int $year, int $quarter): ?array
+{
+    $values = [];
+    $carried = false;
+    $missing = false;
+    $latestDate = (string)($series['latestDate'] ?? '');
+    $latestRate = $series['latestRate'] ?? null;
+    $rates = isset($series['rates']) && is_array($series['rates']) ? $series['rates'] : [];
+    $firstMonth = ($quarter - 1) * 3 + 1;
+    for ($month = $firstMonth; $month < $firstMonth + 3; $month++) {
+        $key = sprintf('%04d-%02d', $year, $month);
+        if (array_key_exists($key, $rates) && is_numeric($rates[$key])) {
+            $values[] = (float)$rates[$key];
+        } elseif ($latestDate !== '' && $key > $latestDate && is_numeric($latestRate)) {
+            $values[] = (float)$latestRate;
+            $carried = true;
+        } else {
+            $missing = true;
+        }
+    }
+    if ($values === []) {
+        return null;
+    }
+    return [
+        'rate' => round(array_sum($values) / count($values), 3),
+        'carried' => $carried,
+        'partial' => $carried || $missing,
+    ];
+}
+
+function addBondYieldsToEstimate(array $estimate, array $series): array
+{
+    $partial = false;
+    foreach ($estimate['points'] as &$point) {
+        if (!isset($point['year'], $point['quarter'])) {
+            continue;
+        }
+        $yield = bondYieldForPeriod($series, (int)$point['year'], (int)$point['quarter']);
+        $point['bondYield'] = $yield['rate'] ?? null;
+        $point['bondYieldCarried'] = $yield['carried'] ?? false;
+        $point['bondYieldPartial'] = $yield['partial'] ?? false;
+        $partial = $partial || (bool)($yield['partial'] ?? false);
+    }
+    unset($point);
+    $estimate['bondYieldSource'] = BOND_YIELD_SOURCE;
+    $estimate['bondYieldLatestDate'] = $series['latestDate'] ?? null;
+    $estimate['bondYieldLatestRate'] = $series['latestRate'] ?? null;
+    $warnings = $partial ? ['Nogle rentekvartaler har manglende eller ikke publicerede måneder. Seneste tilgængelige rente er fremført for nye perioder og markeret med *; manglende historiske måneder indgår ikke i gennemsnittet.'] : [];
+    return ['estimate' => $estimate, 'warnings' => $warnings];
 }
 
 function statbankCategoryPositions($index, $labels = []): array
@@ -883,6 +1095,22 @@ function httpGetJson(string $url, string $cacheKey, int $ttl = CACHE_TTL): array
     return httpJson('GET', $url, null, [], $cacheKey, $ttl);
 }
 
+function httpText(string $url, string $cacheKey, int $ttl): string
+{
+    $cachePath = sys_get_temp_dir() . '/bolighist_' . $cacheKey . '.csv';
+    if ($ttl > 0 && is_file($cachePath) && (time() - filemtime($cachePath)) < $ttl) {
+        $cached = file_get_contents($cachePath);
+        if ($cached !== false && $cached !== '') {
+            return $cached;
+        }
+    }
+    $body = curlFetch($url);
+    if ($ttl > 0) {
+        @file_put_contents($cachePath, $body, LOCK_EX);
+    }
+    return $body;
+}
+
 function httpJson(string $method, string $url, ?array $payload, array $headers, string $cacheKey, int $ttl): array
 {
     $cachePath = sys_get_temp_dir() . '/bolighist_' . $cacheKey . '.json';
@@ -989,7 +1217,7 @@ function renderPage(): void
 <style>
   :root { font-family: Inter, system-ui, sans-serif; color:#111827; background:#f1f5f9; }
   * { box-sizing:border-box; } body { margin:0; }
-  main { max-width:760px; margin:0 auto; padding:32px 20px 80px; }
+  main { max-width:1400px; margin:0 auto; padding:32px 20px 80px; }
   h1 { font-size:26px; margin:0 0 4px; }
   .sub { color:#64748b; margin:0 0 24px; font-size:14px; }
   .search { position:relative; }
@@ -1016,13 +1244,22 @@ function renderPage(): void
   .estimate-disclaimer { background:#fff7ed; color:#9a3412; border-radius:8px; padding:10px 12px; font-size:12px; line-height:1.5; margin:14px 0 0; }
   .sale-baseline { background:#f8fafc; font-weight:600; }
   .estimate-note { color:#64748b; font-size:12px; line-height:1.5; margin:12px 0 0; }
+  .table-scroll { overflow-x:auto; }
+  .estimate-table { min-width:1450px; }
+  .sale-calculator { margin-top:18px; padding-top:16px; border-top:1px solid #e2e8f0; }
+  .sale-calculator label { display:block; font-size:14px; font-weight:600; margin-bottom:8px; }
+  .sale-calculator-row { display:flex; gap:8px; align-items:stretch; max-width:560px; }
+  .sale-calculator-row input { flex:1; min-width:0; padding:10px 12px; font-size:16px; }
+  .sale-calculator-row button { flex:0 0 auto; border:0; border-radius:10px; padding:10px 18px; background:#2563eb; color:#fff; font-weight:600; cursor:pointer; }
+  .sale-calculator-row button:hover { background:#1d4ed8; }
+  .input-error { color:#b91c1c; }
   footer { color:#64748b; font-size:12px; margin-top:24px; line-height:1.6; }
 </style>
 </head>
 <body>
 <main>
   <h1>Boligvurdering</h1>
-  <p class="sub">Indtast en adresse og se officielle ejendomsdata, BBR-, salgs- og vurderingshistorik samt indeksregulerede prisestimater.</p>
+  <p class="sub">Indtast en adresse og se officielle ejendomsdata, BBR- og salgshistorik samt indeksregulerede prisestimater og scenarier.</p>
 
   <?php if (bifrostToken() === ''): ?>
     <div class="notice error">Bifrost-nøglen er ikke konfigureret. Sæt BIFROST_API_KEY eller opret boligvurdering-config.php ved siden af scriptet.</div>
@@ -1035,7 +1272,7 @@ function renderPage(): void
 
   <div id="notice"></div>
   <div id="result"></div>
-  <footer>Adressedata og ejendomskoblinger: Klimadatastyrelsen via Bifrost, CC BY 4.0.<br>BBR-, salgs- og vurderingsdata: Boliga. Boligas API er uofficielt og kan ændre sig.<br>Prisstatistik til estimater: Finance Denmark via Danmarks Statistik, StatBank (BM010/BM011). Estimater er ikke ejendomsvurderinger.</footer>
+  <footer>Adressedata og ejendomskoblinger: Klimadatastyrelsen via Bifrost, CC BY 4.0.<br>BBR- og salgsdata: Boliga. Boligas API er uofficielt og kan ændre sig.<br>Prisstatistik til estimater: Finance Denmark via Danmarks Statistik, StatBank (BM010/BM011).<br>Rente til scenarier: OECD via FRED, IRLTLT01DKM156N (10-årig dansk statsobligationsrente). Skatte- og rentekolonner er forenklede scenarier, ikke officielle beregninger.</footer>
 </main>
 <script>
 "use strict";
@@ -1043,11 +1280,15 @@ const SELF = <?= json_encode($self, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS 
 const sug = document.getElementById("sug"), q = document.getElementById("q"),
       resultEl = document.getElementById("result"), noticeEl = document.getElementById("notice");
 let items = [], active = -1, timer = null, searchVersion = 0;
+let activeEstimate = null, activeSalePrice = null, activeSaleSource = "";
 
 const esc = value => String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#039;"}[ch]));
 const fmt = n => n == null || n === "" ? "-" : new Intl.NumberFormat("da-DK").format(n);
 const fmtKr = n => n == null || n === "" ? "-" : new Intl.NumberFormat("da-DK").format(n) + " kr.";
+const fmtScenarioKr = n => n == null || n === "" || !Number.isFinite(Number(n)) ? "-" : new Intl.NumberFormat("da-DK", { maximumFractionDigits: 2 }).format(Number(n)) + " kr.";
+const fmtPct = n => n == null || n === "" || !Number.isFinite(Number(n)) ? "-" : new Intl.NumberFormat("da-DK", { minimumFractionDigits: 2, maximumFractionDigits: 3 }).format(Number(n)) + " %";
 const fmtPeriod = period => String(period || "").replace(/^(\d{4})K([1-4])$/, "$1 K$2");
+const numeric = value => value == null || value === "" || !Number.isFinite(Number(value)) ? null : Number(value);
 
 async function fetchJson(url) {
   const response = await fetch(url);
@@ -1155,16 +1396,122 @@ function notice(text, cls) {
 }
 function clearNotice() { noticeEl.innerHTML = ""; }
 
+function parsePrice(value) {
+  let text = String(value ?? "").trim().replace(/\s*kr\.?$/i, "").replace(/\s/g, "");
+  if (!text || !/^[\d,.-]+$/.test(text)) return null;
+  if (text.includes(",")) {
+    text = text.replace(/\./g, "").replace(",", ".");
+  } else if (/^-?\d{1,3}(\.\d{3})+$/.test(text)) {
+    text = text.replace(/\./g, "");
+  }
+  const price = Number(text);
+  return Number.isFinite(price) && price > 0 ? price : null;
+}
+
+function periodMonth(period) {
+  const match = String(period || "").match(/^(\d{4})K([1-4])$/);
+  return match ? Number(match[1]) * 12 + Number(match[2]) * 3 : null;
+}
+
+function scenarioTax(value) {
+  const amount = numeric(value);
+  if (amount == null) return null;
+  const positive = Math.max(0, amount);
+  return Math.min(positive, 11500000) * 0.0051 + Math.max(0, positive - 11500000) * 0.014;
+}
+
+function initialSale(data, estimate, sales) {
+  const listing = numeric(data.forSalePrice);
+  if (listing != null && listing > 0) return { price: listing, source: "annonceret udbudspris fra Boliga" };
+  const estimatedSale = numeric(estimate && estimate.salePrice);
+  if (estimatedSale != null && estimatedSale > 0) return { price: estimatedSale, source: "seneste registrerede salgspris" };
+  const firstSale = numeric(sales.length ? sales[0].pris : null);
+  if (firstSale != null && firstSale > 0) return { price: firstSale, source: "seneste registrerede salgspris" };
+  return { price: null, source: "" };
+}
+
+function salePriceSummary(price, source) {
+  return price == null ? "Indtast en salgspris, og tryk Beregn for at opdatere scenariekolonnerne." : `Beregnet med ${fmtScenarioKr(price)} · ${source}.`;
+}
+
+function calculateScenario(estimate, salePrice) {
+  const points = (Array.isArray(estimate && estimate.points) ? estimate.points : []).filter(p => periodMonth(p.period) != null);
+  if (!points.length) return [];
+  const baseline = points.find(p => p.kind === "sale");
+  const salePeriod = baseline ? baseline.period : null;
+  const startPeriod = salePeriod && periodMonth(salePeriod) > periodMonth("2015K1") ? salePeriod : "2015K1";
+  const startMonth = periodMonth(startPeriod);
+  const totalMonths = Math.max(0, periodMonth(points[points.length - 1].period) - startMonth);
+  const enteredPrice = numeric(salePrice);
+  let accumulatedInterest = 0;
+
+  return points.map(p => {
+    const monthDifference = periodMonth(p.period) - startMonth;
+    const months = monthDifference >= 0 ? monthDifference : null;
+    const estimatedValue = numeric(p.price);
+    const validEnteredPrice = enteredPrice != null && enteredPrice > 0 ? enteredPrice : null;
+    const progress = months == null ? null : (totalMonths > 0 ? Math.min(1, months / totalMonths) : 0);
+    const adjustedValue = validEnteredPrice == null || estimatedValue == null || progress == null ? null : validEnteredPrice + (estimatedValue - validEnteredPrice) * progress;
+    const estimatedTax = scenarioTax(estimatedValue);
+    const adjustedTax = scenarioTax(adjustedValue);
+    const taxDifference = estimatedTax == null || adjustedTax == null ? null : estimatedTax - adjustedTax;
+    const rate = numeric(p.bondYield);
+    let interest = null;
+    let compoundInterest = null;
+    let accumulated = null;
+    if (months != null && taxDifference != null && rate != null) {
+      interest = taxDifference * (rate / 100) * months / 12;
+      const monthlyBase = 1 + rate / 100 / 12;
+      if (monthlyBase > 0) {
+        compoundInterest = taxDifference * (Math.pow(monthlyBase, months) - 1);
+        accumulatedInterest += compoundInterest;
+        accumulated = accumulatedInterest;
+      }
+    }
+    return {
+      ...p, months, adjustedValue, estimatedTax, adjustedTax, taxDifference,
+      interest, compoundInterest, accumulatedInterest: accumulated,
+      bondYieldPartial: Boolean(p.bondYieldPartial)
+    };
+  });
+}
+
+function scenarioRowsHtml(estimate, salePrice) {
+  return calculateScenario(estimate, salePrice).map(p => {
+    const area = numeric(p.areaSqmPrice);
+    return `<tr class="${p.kind === "sale" ? "sale-baseline" : ""}">
+      <td>${esc(fmtPeriod(p.period))}${p.kind === "sale" ? " (registreret salg)" : ""}</td>
+      <td class="num">${esc(fmtKr(p.price))}</td>
+      <td class="num">${p.changePercent != null ? esc(fmt(p.changePercent) + " %") : "-"}</td>
+      <td class="num">${area == null ? "-" : esc(fmt(Math.round(area)))}</td>
+      <td class="num">${esc(fmtPct(p.bondYield))}${p.bondYieldPartial ? "*" : ""}</td>
+      <td class="num">${p.months == null ? "-" : esc(fmt(p.months))}</td>
+      <td class="num">${esc(fmtScenarioKr(p.adjustedValue))}</td>
+      <td class="num">${esc(fmtScenarioKr(p.estimatedTax))}</td>
+      <td class="num">${esc(fmtScenarioKr(p.adjustedTax))}</td>
+      <td class="num">${esc(fmtScenarioKr(p.taxDifference))}</td>
+      <td class="num">${esc(fmtScenarioKr(p.interest))}</td>
+      <td class="num">${esc(fmtScenarioKr(p.accumulatedInterest))}</td>
+    </tr>`;
+  }).join("");
+}
+
 function render(title, data) {
   noticeEl.innerHTML = (Array.isArray(data.warnings) ? data.warnings : []).map(w => `<div class="notice warning">${esc(w)}</div>`).join("");
   if (!data.found) {
+    activeEstimate = null;
+    activeSalePrice = null;
+    activeSaleSource = "";
     resultEl.innerHTML = `<div class="card"><h2>${esc(title)}</h2><p>Ingen ejendoms- eller salgsdata blev fundet for adressen.</p></div>`;
     return;
   }
   const i = data.info || {};
   const sales = Array.isArray(data.sales) ? data.sales : [];
-  const valuations = Array.isArray(data.valuations) ? data.valuations : [];
   const estimate = data.priceEstimate && Array.isArray(data.priceEstimate.points) ? data.priceEstimate : null;
+  const initial = initialSale(data, estimate, sales);
+  activeEstimate = estimate;
+  activeSalePrice = initial.price;
+  activeSaleSource = initial.source;
   resultEl.innerHTML = `
     <div class="card">
       <h2>${esc(i.adresse || title)}</h2>
@@ -1179,10 +1526,18 @@ function render(title, data) {
         <dt>Rum</dt><dd>${esc(i.rum ?? "-")}</dd>
         ${data.ouId ? `<dt>Boliga addressId</dt><dd>${esc(data.ouId)}</dd>` : ""}
       </dl>
+      <form id="sale-calculator" class="sale-calculator">
+        <label for="sale-price">Salgspris til beregning (kr.)</label>
+        <div class="sale-calculator-row">
+          <input id="sale-price" name="salePrice" type="text" inputmode="decimal" value="${esc(activeSalePrice == null ? "" : fmt(activeSalePrice))}" placeholder="Fx 7.500.000">
+          <button type="submit">Beregn</button>
+        </div>
+        <p class="estimate-note" id="calculation-summary">${esc(salePriceSummary(activeSalePrice, activeSaleSource))}</p>
+      </form>
     </div>
     <div class="card">
       <h2>Salgshistorik</h2>
-      ${sales.length ? `<table>
+      ${sales.length ? `<div class="table-scroll"><table>
         <thead><tr><th>Dato</th><th class="num">Pris</th><th class="num">kr./m²</th><th>Type</th><th class="num">Forskel vs. bud</th></tr></thead>
         <tbody>${sales.map(s => `<tr>
           <td>${esc(s.dato || "-")}</td>
@@ -1191,41 +1546,52 @@ function render(title, data) {
           <td>${esc(s.type || "-")}</td>
           <td class="num">${s.aendring != null ? esc(String(s.aendring).replace(".", ",") + " %") : "-"}</td>
         </tr>`).join("")}</tbody>
-      </table>` : `<p>Ingen registrerede salg.</p>`}
+      </table></div>` : `<p>Ingen registrerede salg.</p>`}
     </div>
     ${estimate && estimate.points.length ? `<div class="card">
       <h2>Estimeret prisudvikling</h2>
-      <p class="estimate-intro">Seneste registrerede salg er brugt som udgangspunkt. De efterfølgende beløb er indeksregulerede estimater frem til seneste publicerede statistikperiode (${esc(fmtPeriod(estimate.latestPeriod))}).</p>
+      <p class="estimate-intro">Seneste registrerede salg er brugt som udgangspunkt. De efterfølgende beløb er indeksregulerede estimater frem til seneste publicerede statistikperiode (${esc(fmtPeriod(estimate.latestPeriod))}). Den indtastede salgspris ændrer kun scenariekolonnerne, ikke kolonnen Pris / estimat.</p>
       <dl class="kv">
         <dt>Udgangspunkt</dt><dd>${esc(estimate.saleDate)} · ${esc(fmtKr(estimate.salePrice))}</dd>
         <dt>Statistikområde</dt><dd>${esc(estimate.areaName)}</dd>
         <dt>Boligkategori</dt><dd>${esc(estimate.category)}</dd>
         <dt>Kilde</dt><dd>Finance Denmark / StatBank ${esc(estimate.table)}</dd>
+        <dt>Rentekilde</dt><dd>${esc(estimate.bondYieldSource || "Ikke tilgængelig")}</dd>
+        <dt>Seneste renteobservation</dt><dd>${esc(estimate.bondYieldLatestDate || "-")}</dd>
       </dl>
-      <table>
-        <thead><tr><th>Periode</th><th class="num">Pris / estimat</th><th class="num">Ændring</th><th class="num">Område kr./m²</th></tr></thead>
-        <tbody>${estimate.points.map(p => `<tr class="${p.kind === "sale" ? "sale-baseline" : ""}">
-          <td>${esc(fmtPeriod(p.period))}${p.kind === "sale" ? " (registreret salg)" : ""}</td>
-          <td class="num">${esc(fmtKr(p.price))}</td>
-          <td class="num">${p.changePercent != null ? esc(fmt(p.changePercent) + " %") : "-"}</td>
-          <td class="num">${esc(fmt(Math.round(p.areaSqmPrice)))}</td>
-        </tr>`).join("")}</tbody>
-      </table>
-      <p class="estimate-note">Beregning: seneste salgspris × områdets gennemsnitlige realiserede kr./m² i målperioden ÷ områdets kr./m² i salgskvartalet. Salgs kvartalet er udgangspunktet; afsluttede år vises med K4, og det seneste år bruger seneste publicerede kvartal.</p>
-      <p class="estimate-disclaimer"><strong>Ikke en ejendomsvurdering.</strong> Estimaterne tager ikke højde for renoveringer, vedligeholdelse, stand, ændringer af ejendommen eller andre ejendomsspecifikke forhold. Især små områder og kvartaler med få handler kan give usikre resultater.</p>
-    </div>` : ""}
-    ${valuations.length ? `<div class="card">
-      <h2>Offentlige vurderinger</h2>
-      <table>
-        <thead><tr><th>År</th><th class="num">Ejendomsværdi</th><th class="num">Grundværdi</th></tr></thead>
-        <tbody>${valuations.map(v => `<tr>
-          <td>${esc(v.aar || "-")}</td>
-          <td class="num">${esc(fmtKr(v.ejendomsvaerdi))}</td>
-          <td class="num">${esc(fmtKr(v.grundvaerdi))}</td>
-        </tr>`).join("")}</tbody>
-      </table>
+      <div class="table-scroll"><table class="estimate-table">
+        <thead><tr><th>Periode</th><th class="num">Pris / estimat</th><th class="num">Ændring</th><th class="num">Område kr./m²</th><th class="num">Statsobligationsrente p.a.</th><th class="num">Måneder</th><th class="num">Justeret værdi</th><th class="num">Skat af estimat</th><th class="num">Skat af justeret værdi</th><th class="num">Skatteforskel</th><th class="num">Rente af skatteforskel</th><th class="num">Akkumuleret rente (renters rente)</th></tr></thead>
+        <tbody id="estimate-rows">${scenarioRowsHtml(estimate, activeSalePrice)}</tbody>
+      </table></div>
+      <p class="estimate-note">Prisestimat: seneste salgspris × områdets gennemsnitlige realiserede kr./m² i målperioden ÷ områdets kr./m² i salgskvartalet. Afsluttede år vises med K4, og det seneste år bruger seneste publicerede kvartal.</p>
+      <p class="estimate-note">Måneder regnes fra udgangen af det seneste af K1 2015 og salgskvartalet til udgangen af hver række. K2 2018 til K4 2018 giver 6 måneder. Rækker før start vises uden scenariefelter. Justeret værdi = indtastet salgspris + (pris/estimat − indtastet salgspris) × måneder ÷ måneder i seneste række.</p>
+      <p class="estimate-note">Renten er kvartalsgennemsnittet af de månedlige observationer. Skat = 0,51% af værdien op til 11.500.000 kr. + 1,4% af den del, der overstiger grænsen. Skatteforskel = skat af estimat − skat af justeret værdi. Med r som årsrenten omregnet fra procent til decimaltal (3,08% = 0,0308): Rente af skatteforskel = skatteforskel × r × måneder/12. Akkumuleret rente er summen af hver rækkes skatteforskel × ((1 + r/12)^måneder − 1), altså månedlig renters rente. * markerer kvartaler med fremførte eller manglende rentemålinger; negative renter kan give negative beløb.</p>
+      <p class="estimate-disclaimer"><strong>Forenklet scenarie – ikke en officiel skatte- eller låneberegning.</strong> Skattefelterne bruger den valgte model på hele værdien med grænsen 11.500.000 kr. og ikke de officielle regler om bl.a. 80% beskatningsgrundlag og årlige progressionsgrænser. Estimaterne er heller ikke ejendomsvurderinger og tager ikke højde for renoveringer, vedligeholdelse, stand, ændringer af ejendommen eller andre ejendomsspecifikke forhold.</p>
     </div>` : ""}
   `;
+  const form = document.getElementById("sale-calculator");
+  if (form) {
+    form.addEventListener("submit", event => {
+      event.preventDefault();
+      const input = document.getElementById("sale-price");
+      const summary = document.getElementById("calculation-summary");
+      const price = parsePrice(input ? input.value : "");
+      if (price == null) {
+        if (summary) summary.innerHTML = '<span class="input-error">Indtast en gyldig salgspris over 0 kr.</span>';
+        if (input) input.focus();
+        return;
+      }
+      if (!activeEstimate) {
+        if (summary) summary.innerHTML = '<span class="input-error">Der er ikke et prisestimat at beregne ud fra.</span>';
+        return;
+      }
+      activeSalePrice = price;
+      activeSaleSource = "dit indtastede beløb";
+      const rows = document.getElementById("estimate-rows");
+      if (rows) rows.innerHTML = scenarioRowsHtml(activeEstimate, price);
+      if (summary) summary.innerHTML = esc(salePriceSummary(price, activeSaleSource));
+    });
+  }
 }
 </script>
 </body>
